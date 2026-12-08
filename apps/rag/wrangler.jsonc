@@ -8,17 +8,34 @@
   "preview_urls": false,
   "vars": {
     "GENERATION_MODEL": "openai/gpt-6-luna",
+    // Reasoning effort for generation and rewrite: none | minimal | low | medium
+    // | high | xhigh | max. "low" is the measured production default; evaluate
+    // "medium" offline before changing it (latency and tokens grow).
+    "GENERATION_REASONING_EFFORT": "low",
     "EMBEDDING_MODEL": "openai/text-embedding-3-small",
     "EMBEDDING_DIMENSIONS": 1536,
     "RETRIEVAL_MODE": "hybrid",
     // Sources sent to the model; the input budget must fit them (README).
     "ANSWER_EVIDENCE_LIMIT": 8,
+    // Candidates retrieved before diversity (>= ANSWER_EVIDENCE_LIMIT, <= 20) and
+    // max evidence chunks per document version (0 = no cap).
+    "ANSWER_CANDIDATE_LIMIT": 16,
+    "ANSWER_MAX_CHUNKS_PER_VERSION": 4,
     "GENERATION_MAX_INPUT_CHARS": 32000,
     // Retrieval question for follow-ups: none | concat | rewrite (rewrite adds
     // one LLM call per follow-up with the same GENERATION_MODEL and falls back
     // to concat on any failure; see README "Conversación y alcance").
     "FOLLOWUP_STRATEGY": "rewrite",
-    "FOLLOWUP_REWRITE_MAX_TOKENS": 256,
+    "FOLLOWUP_REWRITE_MAX_TOKENS": 512,
+    // With rewrite: standalone questions of at most this many content words are
+    // also rewritten into corpus vocabulary (in parallel with the original
+    // retrieval) and RRF-fused with it (one extra LLM call); 0 disables.
+    "REWRITE_SHORT_MAX_WORDS": 3,
+    // With rewrite: longer standalone questions are rewritten only when the
+    // original retrieval is weak (no FTS5 hit or fewer than this many
+    // candidates); 0 disables. Rewrite + extra retrieval must finish 12 s after
+    // the request starts, or the original retrieval is kept.
+    "REWRITE_WEAK_MIN_CANDIDATES": 4,
     "FOLLOWUP_REWRITE_TIMEOUT_SECONDS": 8,
     // Minimum Vectorize cosine score (0..1]; empty = disabled (not calibrated).
     "MIN_RELEVANCE": ""

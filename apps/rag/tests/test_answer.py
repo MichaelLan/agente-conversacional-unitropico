@@ -128,22 +128,36 @@ def test_answer_with_catalog_citation_and_prompt_data():
 
 
 def test_system_prompt_rules():
-    """Keep the Spanish policy: evidence only, citations, abstention, conflicts."""
+    """Keep the Spanish policy: evidence only, citations, scope, conflicts, style."""
     for fragment in (
         "español",
         "únicamente con información presente",
         "No inventes requisitos, fechas",
         "chunk_id",
-        "abstente",
         "disposiciones diferentes",
         "no elijas",
-        "vigencia",
+        "Vigencia: menciónala una sola vez",
         "texto plano",
-        "Si la pregunta es amplia",
-        "si las fuentes no bastan para responder, abstente.",
         "No uses conocimiento externo.",
+        # Student vocabulary maps to the corpus "apoyos".
+        '"beca", "auxilio", "subsidio", "bono"',
+        # Broad questions: overview of every program in the evidence.
+        "panorama breve de cada programa",
+        # Ambiguous questions: per program or a short clarifying question.
+        "pregunta corta",
+        "de aclaración",
+        # Most recent convocatoria unless the question names the other.
+        "la más reciente o vigente",
+        # Short direct answer first.
+        "2 a 5 líneas",
+        "tono cercano",
+        '{"status":"out_of_scope","answer":null,"citations":[]}',
+        '{"status":"abstained","answer":null,"citations":[]}',
     ):
-        assert fragment in SYSTEM_PROMPT
+        assert fragment in SYSTEM_PROMPT, fragment
+    # The over-abstention clause of the previous prompt is gone.
+    assert "aunque las fuentes contengan palabras parecidas" not in SYSTEM_PROMPT
+    assert "Markdown" in SYSTEM_PROMPT
 
 
 def test_citation_uses_current_catalog_title():
@@ -271,6 +285,19 @@ def test_model_abstained():
     assert_abstained(result, "model_abstained")
 
 
+def test_uncited_answer_is_model_abstained():
+    """Contract v1.1: an answer without citations is model_abstained, not invalid."""
+    result, *_ = run({**VALID, "citations": []})
+    assert_abstained(result, "model_abstained")
+
+
+def test_out_of_scope_signal():
+    """The model's out_of_scope status maps to reason out_of_scope."""
+    result, *_ = run({"status": "out_of_scope", "answer": None, "citations": []})
+    assert_abstained(result, "out_of_scope")
+    assert "out_of_scope" in ANSWER_CANDIDATE_SCHEMA["properties"]["status"]["enum"]
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -279,13 +306,15 @@ def test_model_abstained():
         {**VALID, "answer": None},
         {**VALID, "answer": " \n"},
         {**VALID, "answer": 1},
-        {**VALID, "citations": []},
         {**VALID, "extra": "secret"},
         {**VALID, "citations": None},
         {**VALID, "citations": [{"chunk_id": 1, "quote": None}]},
         {**VALID, "citations": [{"chunk_id": "c1", "quote": QUOTE, "page": 2}]},
         {"status": "abstained", "answer": "no", "citations": []},
         {"status": "abstained", "answer": None, "citations": VALID["citations"]},
+        {"status": "out_of_scope", "answer": "no", "citations": []},
+        {"status": "out_of_scope", "answer": None, "citations": VALID["citations"]},
+        {**VALID, "citations": [], "answer": None},
         GeneratedText("{broken"),
         GeneratedText("```json\n{}\n```"),
         GeneratedText('{"status":"answered","status":"abstained"}'),

@@ -210,6 +210,10 @@ def build_app(
         rewriter=rewriter,
         rewrite_timeout=settings.rewrite_timeout_seconds,
         min_relevance=settings.min_relevance,
+        rewrite_short_max_words=settings.rewrite_short_max_words,
+        rewrite_weak_min_candidates=settings.rewrite_weak_min_candidates,
+        candidate_limit=settings.retrieval_candidates,
+        max_per_version=settings.max_chunks_per_version or None,
     )
     return create_app(retrieval_service=retrieval, answer_service=answer)
 

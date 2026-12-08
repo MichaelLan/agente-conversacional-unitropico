@@ -13,6 +13,14 @@ Vectorize/gateway, y en `pywrangler dev --local` contra D1 local (recuperación
 léxica). **Nunca se ha ejecutado contra Vectorize, el gateway real ni D1
 remoto**; los recursos remotos no existen todavía.
 
+**Contrato v1.1 y calidad de respuesta (2026-12-07, tras la auditoría de
+producción):** motivos `small_talk` y `out_of_scope`, respuestas sin citas →
+`model_abstained`, cabeceras de diagnóstico (WP-R1), consulta FTS con
+stopwords/periodos/prefijos/sinónimos, reescritura de preguntas cortas con
+fusión RRF, diversidad de evidencia, citas limpias para mostrar y prompt
+revisado. Solo probado offline (tests con dobles); pendiente de desplegar y
+medir con el harness.
+
 ## Contrato HTTP
 
 - `GET /health` → `200 {"status":"ok"}` (vida local, no readiness).
@@ -34,17 +42,30 @@ Petición (campos extra prohibidos en todos los niveles, tipos estrictos):
 | HTTP | Cuerpo |
 | --- | --- |
 | `200 answered` | `answer` (texto plano en español), `citations` ≥ 1, `reason: null`, `referral: null` |
-| `200 abstained` | `answer: null`, `citations: []`, `reason` ∈ `no_evidence`, `model_abstained`, `invalid_output`, `invalid_citation`, `stale_source`; `referral` fijo |
+| `200 abstained` | `answer: null`, `citations: []`, `reason` ∈ `no_evidence`, `model_abstained`, `invalid_output`, `invalid_citation`, `stale_source`, `out_of_scope`, `small_talk` (contrato v1.1); `referral` fijo |
 | `503` | `{"status":"unavailable","referral":"..."}`: falta infraestructura (adaptadores, clave, fetch) o falla el proveedor/catálogo |
 | `422` | validación de FastAPI |
+
+**Cabeceras de diagnóstico (WP-R1, contrato v1.1).** El cuerpo JSON no cambia;
+`apps/api` lee estas cabeceras opcionales en `200` y `503` (`api/answer.py`,
+`diagnostic_headers`). Ausentes si no hay dato (p. ej. `small_talk` no lleva
+ninguna):
+
+| Cabecera | Ejemplo | Significado |
+| --- | --- | --- |
+| `Server-Timing` | `rewrite;dur=12, retrieval;dur=340, generation;dur=2100, validation;dur=5` | ms enteros, solo las fases que corrieron. Con la reescritura de preguntas cortas la recuperación original **se solapa** con `rewrite`; tras una recuperación débil, `retrieval` incluye la reescritura y la segunda recuperación |
+| `X-Usage-Total-Tokens` | `5321` | `total_tokens` de generación + reescritura (los que el proveedor reporte) |
+| `X-Retrieval-Question` | `%C2%BFCu%C3%A1l%20es...` | texto usado para recuperar, UTF-8 percent-encoded (`urllib.parse.quote(..., safe="")`, solo ASCII), ≤ 500 code points decodificados; solo si difiere de la pregunta **y la petición no traía historial** (reescritura autónoma: pregunta corta o recuperación débil). Los seguimientos (`rewrite`/`concat`) derivan el texto del historial y **nunca** emiten la cabecera, así la API no almacena texto sacado del historial. Puede contener datos del estudiante: la API debe depurarlo antes de registrar |
 
 Cada cita: `chunk_id, document_id, document_title, version_id, version_label,
 section, page_start, page_end, quote`. Todo sale del catálogo salvo `quote`, que
 se valida contra el chunk. Los motivos de abstención significan:
 
+- `small_talk`: saludo, agradecimiento, despedida o "¿quién eres?/¿qué puedes hacer?" sin pregunta real (`services/small_talk.py`, la frase completa debe ser charla). Se responde **antes** de recuperar o llamar al LLM (`generation_attempted=false`). "Hola, ¿qué becas hay?" sigue el flujo RAG normal. **Con historial** la regla es más estricta (`is_conversation_small_talk`): solo saludos, agradecimientos y despedidas puros ("gracias", "chao"); "¿y qué más?", "¿qué tal…?", "¿cómo funciona esto?", "¿qué es esto?", "¿qué haces?" u "ok, ¿y?" van por RAG como seguimiento.
 - `no_evidence`: la recuperación funcionó pero no quedó evidencia admisible, **o** la mejor similitud semántica quedó por debajo de `MIN_RELEVANCE` si está activado (`below_threshold=true` en `answer_metrics`). No se llama al LLM.
-- `model_abstained`: el modelo devolvió una abstención bien formada.
-- `invalid_output`: JSON inválido, claves duplicadas o extra, `answered` sin texto o sin citas, abstención con contenido.
+- `out_of_scope`: el modelo marcó la pregunta como ajena a Bienestar/al corpus (`status: "out_of_scope"` en la salida estructurada).
+- `model_abstained`: el modelo devolvió una abstención bien formada (pregunta de Bienestar sin información en las fuentes), **o** una respuesta con texto pero **sin citas** (no verificable; antes era `invalid_output`).
+- `invalid_output`: JSON inválido, claves duplicadas o extra, `answered` sin texto, abstención/`out_of_scope` con contenido.
 - `invalid_citation`: **ninguna** cita es válida. Las citas inválidas (`chunk_id` desconocido o repetido, `quote` no literal o demasiado corta) se **descartan** y la respuesta se devuelve con las restantes; solo si no queda ninguna se abstiene. `answer_metrics` registra `dropped_citations=<n>`.
 - `stale_source`: el catálogo cambió durante la generación (despublicado, revisión, hash, páginas…).
 
@@ -58,10 +79,12 @@ puntuación y puntos suspensivos (`…`/`...`) de los extremos. Debe quedar como
 **subcadena contigua** del chunk plegado con **al menos 12 caracteres no
 blancos** (así no pasan “de” o “2026”, y sí “30 de junio de 2026”). Sin
 similitud difusa: unos puntos suspensivos en medio, un dato cambiado o palabras
-omitidas no coinciden. La cita devuelta es el **tramo del propio chunk** que
-coincide (espacios colapsados, invisibles eliminados), no la grafía del modelo:
-se muestra como evidencia y, tras el plegado, la del modelo podría diferir del
-texto fuente (tildes, mayúsculas, comillas).
+omitidas no coinciden. Las barras invertidas (escapes Markdown de la extracción,
+`1\.`) se ignoran al plegar. La validación usa el **tramo del propio chunk** que
+coincide, no la grafía del modelo; la cita devuelta es ese tramo **limpio para
+mostrar** (`display_quote`): sin escapes (`1\.` → `1.`), sin `**`/`` ` ``, sin
+filas separadoras de tablas y con las barras `|` de tabla convertidas en ` · `.
+El contrato solo exige `quote` como cadena no vacía.
 
 **Historial:** se envía al LLM como dato (`historial` dentro del JSON de usuario),
 no como mensajes con rol. La generación recibe siempre la pregunta original y el
@@ -70,18 +93,27 @@ historial; lo que se usa para **recuperar** depende de `FOLLOWUP_STRATEGY` (ver
 primero los turnos más antiguos y después las fuentes de menor rango; si ni una
 fuente cabe, `503`.
 
-**Prompt** (`services/prompt.py`, español): solo evidencia dada, citar por
-`chunk_id` con quote literal, ante preguntas amplias ("qué becas/apoyos hay")
-responder con lo que sí contienen las fuentes y aclarar que puede haber más,
-abstenerse si no basta o si la pregunta no trata de
-servicios, apoyos, programas, convocatorias o trámites de Bienestar
-Universitario/Fomento Socioeconómico (aunque las fuentes tengan palabras
-parecidas o se pudiera responder con conocimiento general; un seguimiento de un
-tema de Bienestar del historial sí está en alcance),
-exponer disposiciones distintas con su cita sin elegir, considerar la vigencia
-(`vigencia`, `vigente_desde`, `vigente_hasta` frente a `fecha_consulta`), no
-inventar requisitos/fechas/beneficios, texto plano sin Markdown. Por fuente se
-envían título, versión, vigencia, páginas, sección y texto.
+**Prompt** (`services/prompt.py`, español, revisado tras la auditoría del
+2026-12-07): solo evidencia dada, citar por `chunk_id` con quote literal, no
+inventar; "beca", "auxilio", "subsidio", "bono", "ayuda", "plata" se refieren a
+los apoyos de las fuentes ("cuánto pagan" = valor/monto); preguntas amplias
+("¿becas?", "¿qué apoyos hay?") → panorama breve de **cada** programa presente
+en la evidencia; ambiguas → respuesta por programa o una pregunta corta de
+aclaración al final (que solo nombra programas de las fuentes; el ejemplo del
+prompt es neutro, `<programa A>`); entre convocatorias/versiones del mismo documento, la más
+reciente salvo que la pregunta nombre otra; fuentes distintas en conflicto →
+exponer cada una sin elegir; vigencia **una sola vez** y solo si las fechas
+importan; respuesta directa de 2–5 líneas primero y luego detalles; tono
+cercano; texto plano sin Markdown. Estados: `answered`, `out_of_scope` (ajena
+a Bienestar/corpus; un seguimiento de un tema de Bienestar sí está en alcance, y
+también un apoyo de Bienestar ligado a un trámite de otra dependencia, p. ej.
+un descuento en la matrícula)
+y `abstained` (de Bienestar pero sin información). Se eliminó la cláusula que
+forzaba abstenerse "aunque las fuentes tengan palabras parecidas". Por fuente se
+envían título, versión, vigencia, páginas, sección y texto. El prompt de reescritura
+permite mapear vocabulario genérico ("beca" → "apoyo socioeconómico") pero no
+añadir nombres propios de programas, convocatorias o resoluciones que no estén
+en la pregunta o en las preguntas del usuario del historial.
 
 **Derivación:** texto fijo configurable por constructor (`DEFAULT_REFERRAL`),
 sin teléfonos, correos ni ubicaciones inventados.
@@ -155,23 +187,37 @@ pregunta ─┬─ D1LexicalRetriever (FTS5 bm25, solo publicadas) ──┐
           └─ VectorRetriever (GatewayEmbedder → VECTORIZE) ────┴─ RRF ─ D1 load ─ RetrievalService (revalida en D1)
 ```
 
-- **Léxico** (`infra/d1.py`): `build_fts5_query` (copia de
-  `infra/d1/tests/fts_query.py`, test de deriva por AST) + `search_chunks` de
-  `infra/d1/queries.sql` (copia literal, test de deriva). Si la consulta FTS
-  queda vacía no se consulta D1.
-- **Sinónimos FTS** (`infra/fts_synonyms.py`, `WELFARE_SYNONYMS`): tabla
-  pequeña y direccional para el dominio. `beca(s)` → apoyo(s), auxilio(s),
-  estímulo(s), subsidio(s), beneficio(s); `ayuda(s)` → apoyo(s), auxilio(s);
-  formas de inscribir/postular (inscribo, inscribirme, inscripción, postularme,
-  postulación…) → inscripción(es), inscribirse, postulación(es), postularse;
-  `requisito` ↔ `requisitos`. Las palabras ya específicas del corpus (`apoyo`)
-  no se expanden. Claves plegadas (sin tildes): el tokenizador `unicode61
-  remove_diacritics 2` iguala `estímulo`/`estimulo`; no hay stemming, por eso
-  se listan plurales. Máximo 12 términos extra; son literales fijos entre
-  comillas (`quote_term`), nunca texto del usuario. Como FTS5 no pondera
-  términos, si la expansión añade algo se lanzan **dos** consultas en paralelo
-  (la de referencia y la ampliada) y los aciertos de sinónimos solo
-  **rellenan** detrás de los exactos (`synonyms=None` lo desactiva).
+- **Léxico** (`infra/d1.py` + `infra/lexical_query.py`): `build_lexical_query`
+  + `search_chunks` de `infra/d1/queries.sql` (copia literal, test de deriva).
+  Si la consulta FTS queda vacía no se consulta D1. `infra/fts_query.py` sigue
+  siendo la copia de referencia de `infra/d1/tests/fts_query.py` (test de
+  deriva por AST) pero el worker ya no la usa. Reglas (`domain/text.py`):
+  NFKC; periodos `2026-1`/`2025 - 2` → frase `"2026 1"` (no cada "1" del
+  corpus); tokens de letras/dígitos plegados (minúsculas, sin tildes, como
+  `unicode61 remove_diacritics 2`); fuera stopwords (artículos, preposiciones,
+  interrogativos `qué/cuánto/cuándo/cómo…`, muletillas `q, hay, ay, puedo,
+  tengo, necesito, quiero, kiero, son…`), letras sueltas y números de 1–2
+  dígitos; *stemming* ligero (plural `-ciones` → `-cion`, `-es` tras l/r/n/d/z
+  con ≥ 6 letras, vocal + `-s` con ≥ 5 letras: "becas" → "beca", "apoyos" →
+  "apoyo"; vocal final de palabras largas) con término prefijo (`"requisit"*`,
+  `"beca"*`) solo si el tallo conserva ≥ 5 letras, o ≥ 4 si se quitó un plural. Cada término va entre comillas (comillas internas
+  duplicadas) con `*` opcional, unidos por ` OR `, siempre como parámetro.
+- **Sinónimos FTS** (`infra/fts_synonyms.py`, `WELFARE_SYNONYMS`): cada
+  disparador (token plegado, **incluidas** stopwords como "cuánto" o
+  "necesito") tiene términos `primary` (entran en la consulta principal) y
+  `backfill` (solo en la ampliada). Grupos: `cuánto/paga/pagan/pago/plata/
+  dinero` → valor, monto | pesos, transferencia, TMC, mensual;
+  `beca/auxilio/subsidio/bono/ayuda` → apoyo | auxilio, estímulo, subsidio,
+  beneficio, socioeconómico; `comida/almuerzo/alimentos/refrigerio/mercado`
+  → alimentación | alimentario, almuerzo; `inscribirme/aplicar/postularme/
+  registro…` → inscripción, postulación | preregistro, inscribirse,
+  postularse, formulario; `requisitos/necesito/piden/condiciones` →
+  requisitos | condiciones, criterios; `cuándo/fecha/plazo` → fechas,
+  cronograma | plazo(s). Máximo 6 `primary` y 12 `backfill`; son literales
+  fijos, nunca texto del usuario. Como FTS5 no pondera términos, si el
+  `backfill` añade algo se lanzan **dos** consultas en paralelo (principal y
+  ampliada) y los aciertos solo-ampliada **rellenan** detrás
+  (`synonyms=None` desactiva la tabla).
 - **Semántico** (`infra/vectorize.py`, `infra/embeddings.py`): un embedding por
   pregunta (`POST https://ai-gateway.vercel.sh/v1/embeddings`, valida nº de
   vectores, índice, longitud = `EMBEDDING_DIMENSIONS` y floats finitos; sin
@@ -191,9 +237,26 @@ pregunta ─┬─ D1LexicalRetriever (FTS5 bm25, solo publicadas) ──┐
   (`registry_by_chunk_id`) tras generar → `stale_source` si cambió. D1 es la
   única fuente de verdad: los vectores de versiones no publicadas se descartan.
   Coste por `/answer`: 1 FTS (2 si hay sinónimos) + 1 carga + 1 lote de
-  catálogo + 1 por cita. Con `ANSWER_EVIDENCE_LIMIT=8` el servicio pide
-  `8 × 3 = 24` candidatos (sobremuestreo para descartes del catálogo) y cada
-  canal devuelve `max(24, 50) = 50` (tope `topK` de Vectorize), de sobra para 8.
+  catálogo + 1 por cita (todo ×2 en la recuperación doble de preguntas
+  cortas). `/answer` pide `ANSWER_CANDIDATE_LIMIT` candidatos (defecto
+  `min(20, 2 × ANSWER_EVIDENCE_LIMIT)` = 16) y el servicio de recuperación los
+  sobremuestrea ×3 (48) para descartes del catálogo; cada canal devuelve
+  `max(48, 50) = 50` (tope `topK` de Vectorize).
+- **Diversidad** (`services/diversity.py`, `diversify`): de los candidatos se
+  quedan `ANSWER_EVIDENCE_LIMIT`. Títulos iguales tras quitar los tokens con
+  dígitos forman una familia (p. ej. las convocatorias 2025-2 y 2026-1 de
+  alimentación), siempre que lo que queda nombre algo concreto: ≥ 2 palabras
+  distintivas (ni stopwords ni palabras genéricas de tipo de documento como
+  "resolución", "acuerdo", "convocatoria"). Títulos genéricos ("Resolución No.
+  001 de 2026", "Convocatoria 2026-1") conservan sus dígitos y no se agrupan.
+  El catálogo del RAG no expone `document_type`, así que el título es la única
+  señal. En una familia con varias versiones gana la que la pregunta
+  nombra (periodo `2025-2` o año) y, si no, la más reciente (no vencida según
+  `effective_until`, periodo del título, `effective_from`, año del título); las
+  otras versiones solo **rellenan** huecos al final. Además, como máximo
+  `ANSWER_MAX_CHUNKS_PER_VERSION` (4) chunks por versión, salvo que no quede
+  nada más. Así una sola convocatoria no ocupa los 8 huecos y las preguntas
+  amplias ven también Renta Joven o Fomento.
 - Interfaces async simples y sin FastAPI (`search(question, limit) →
   [RankedChunk]`, `embed(texts) → vectores`, `load(ids)`), envueltas como
   `BaseRetriever`/`Embeddings` de LangChain (ver arriba). `VectorRetriever`
@@ -216,7 +279,35 @@ pregunta original + historial**.
 | --- | --- | --- |
 | `none` | Solo la pregunta actual (comportamiento anterior). | 0 |
 | `concat` (defecto de `Settings`) | Si el historial tiene algún turno `user` **y** la pregunta actual tiene **≤ 10 palabras** (separadas por espacios, `CONCAT_MAX_WORDS`), se recupera con `"<última pregunta del usuario> <pregunta actual>"` (espacios colapsados). La anterior se recorta por el final para no pasar de 500 caracteres; la actual nunca se recorta. En otro caso, la pregunta actual. | 0 |
-| `rewrite` (**desplegado** en `wrangler.jsonc`) | Con historial no vacío, una cadena LCEL async (`build_rewrite_prompt` → chat model → parser estricto) pide al modelo una pregunta autónoma en español **sin responderla y sin añadir hechos** (del historial solo puede tomar el tema). Salida `{"question": str}` con `response_format` `json_schema` `strict` (`STANDALONE_QUESTION_SCHEMA`), cliente propio con `FOLLOWUP_REWRITE_MAX_TOKENS` (256) y `FOLLOWUP_REWRITE_TIMEOUT_SECONDS` (8 s, también como `asyncio.timeout` en el servicio). JSON inválido, claves duplicadas o extra, texto vacío o > 500 caracteres, error del proveedor o timeout → **fallback a `concat`** con `answer_rewrite_fallback error=<código>`. | 1 llamada al LLM por seguimiento (entrada ≈ prompt + historial, hasta ~4 000 tokens con 6 turnos de 2 000 caracteres; salida ≤ 256, incluido razonamiento) |
+| `rewrite` (**desplegado** en `wrangler.jsonc`) | Con historial no vacío, una cadena LCEL async (`build_rewrite_prompt` → chat model → parser estricto) pide al modelo una pregunta autónoma en español **sin responderla y sin añadir hechos** (del historial solo puede tomar el tema). Salida `{"question": str}` con `response_format` `json_schema` `strict` (`STANDALONE_QUESTION_SCHEMA`), cliente propio con `FOLLOWUP_REWRITE_MAX_TOKENS` (512) y `FOLLOWUP_REWRITE_TIMEOUT_SECONDS` (8 s, también como `asyncio.timeout` en el servicio). JSON inválido, claves duplicadas o extra, texto vacío o > 500 caracteres, error del proveedor o timeout → **fallback a `concat`** con `answer_rewrite_fallback error=<código>`. | 1 llamada al LLM por seguimiento (entrada ≈ prompt + historial, hasta ~4 000 tokens con 6 turnos de 2 000 caracteres; salida ≤ 512, incluido razonamiento) |
+
+**Reescritura de preguntas sin historial** (solo con `rewrite`): la misma
+cadena de reescritura pasa la pregunta al vocabulario del corpus ("cuanto
+pagan" → "¿Cuál es el valor o monto del apoyo socioeconómico?") sin añadir
+hechos; se recupera también con la reescrita y ambas listas se fusionan con
+RRF (`fuse_results`, k=60). Se dispara en dos casos:
+
+- **Pregunta corta** (`REWRITE_SHORT_MAX_WORDS`, defecto 3): como mucho ese
+  número de palabras de contenido (`domain/text.py`: sin stopwords, letras
+  sueltas ni números de 1–2 dígitos). La recuperación original arranca **a la
+  vez** que la reescritura (`followup_used=expand`).
+- **Recuperación débil** (`REWRITE_WEAK_MIN_CANDIDATES`, defecto 4): para el
+  resto, primero se recupera con la pregunta original y solo se reescribe si
+  el resultado es débil: sin evidencia, **ningún acierto léxico** (FTS5,
+  `RetrievalResult.lexical_hits == 0`) o menos de ese número de candidatos
+  (`followup_used=expand_weak`). Una recuperación sana no paga reescritura.
+
+Si la reescritura falla, devuelve lo mismo, su recuperación no está
+disponible o no termina a tiempo, se usa solo la recuperación original
+(`answer_rewrite_fallback` / `answer_expand_deadline`). **Plazo:** reescritura
++ segunda recuperación deben acabar a los `EXPANSION_DEADLINE_SECONDS` (12 s)
+del inicio de la petición (`asyncio.timeout_at`). Peor caso de una pregunta
+sin historial ≈ máx(recuperación, 12 s) + generación (timeout del gateway
+20 s) + revalidación ≈ 33 s; seguimientos ≈ 8 s de reescritura + recuperación
++ 20 s ≈ 38 s; ambos por debajo del timeout de 45 s de la API. Coste: 1
+llamada al LLM más (≤ 512 tokens) y una segunda recuperación, solo en esos
+casos; 0 desactiva cada disparador. La generación sigue recibiendo la pregunta
+original.
 
 Por qué la regla de `concat`: es explícita, gratuita e independiente del idioma.
 Limitar a preguntas cortas evita contaminar la recuperación cuando el
@@ -254,21 +345,24 @@ Por qué coseno y no otra señal:
 Límite: sin puntuación semántica (`RETRIEVAL_MODE=lexical`, `hybrid` degradado
 o canal semántico caído) el umbral **no se aplica** (`threshold=unscored`) y se
 sigue como hasta ahora; para evaluarlo hay que usar `hybrid` o `semantic`. El
-contrato v1 fija los motivos de abstención, por eso no hay un motivo nuevo:
-`no_evidence` incluye "por debajo del umbral".
+umbral no tiene motivo propio: `no_evidence` incluye "por debajo del umbral".
 
-Además, el prompt de sistema (regla 5) pide abstenerse explícitamente si la
-pregunta no trata de Bienestar Universitario/Fomento Socioeconómico; eso cubre
-lo que el umbral no ve (fuentes léxicamente parecidas a una pregunta ajena).
+Además, el prompt de sistema (regla 11) pide `status: "out_of_scope"` si la
+pregunta no trata de Bienestar Universitario/Fomento Socioeconómico (motivo
+`out_of_scope` del contrato v1.1); eso cubre lo que el umbral no ve (fuentes
+léxicamente parecidas a una pregunta ajena). `no_evidence` sigue siendo "en
+alcance pero sin evidencia recuperada" (antes del LLM).
 
 ### Métricas y cómo evaluarlas (`evaluations/rag`)
 
 `answer_metrics` añade, sin contenido: `followup_strategy` (configurada),
-`followup_used` (`none|concat|rewrite`: qué regla produjo el texto
-recuperado), `followup_fallback` (`true` si el rewrite falló),
-`rewrite_ms`, `rewrite_tokens`, `threshold` (`off|pass|below|unscored`),
-`below_threshold` y `dropped_citations` (citas descartadas por inválidas o
-repetidas). Con `RAG_LOG_LEVEL=INFO`.
+`followup_used` (`none|concat|rewrite|expand`: qué regla produjo el texto
+recuperado; `expand` = reescritura de pregunta corta fusionada),
+`followup_fallback` (`true` si el rewrite falló), `rewrite_ms`,
+`rewrite_tokens`, `threshold` (`off|pass|below|unscored`), `below_threshold`,
+`dropped_citations` (citas descartadas por inválidas o repetidas) y
+`retrieval_fused` (`true` si se fusionaron dos recuperaciones). Con
+`RAG_LOG_LEVEL=INFO`.
 
 1. **Seguimientos:** arrancar el RAG con `FOLLOWUP_STRATEGY=none`, correr
    `answer --label fu-none --category follow_up`; repetir con `concat` y
@@ -305,12 +399,14 @@ campo, nunca con valores.
 | --- | --- | --- |
 | `AI_GATEWAY_API_KEY` | secret (`wrangler secret put`) | ausente ⇒ `/answer` 503 |
 | `GENERATION_MODEL` | var | `openai/gpt-6-luna` |
-| `GENERATION_REASONING_EFFORT` | var | `low` (`none…max`) |
+| `GENERATION_REASONING_EFFORT` | var | `low` (`none…max`; también la usa la reescritura). `wrangler.jsonc` lo declara en `low`; evaluar `medium` offline antes de cambiarlo |
 | `GENERATION_MAX_TOKENS` | var | `2048` (incluye tokens de razonamiento) |
 | `GENERATION_MAX_INPUT_CHARS` | var | `32000` (sistema + usuario; única fuente para servicio y gateway). Prompt de sistema ≈ 2 600 + 8 fuentes × ≈ 2 200 (chunks ≤ 1 800 caracteres en JSON con metadatos) ≈ 20 000; el resto queda para historial, que se descarta primero. Peor caso ≈ 8–9 k tokens de entrada |
 | `AI_GATEWAY_URL` | var | `https://ai-gateway.vercel.sh/v1/chat/completions` |
 | `AI_GATEWAY_TIMEOUT_SECONDS` | var | `20` |
 | `ANSWER_EVIDENCE_LIMIT` | var | `8` (1..20) |
+| `ANSWER_CANDIDATE_LIMIT` | var | vacío = `min(20, 2 × ANSWER_EVIDENCE_LIMIT)`; `wrangler.jsonc`: `16` (≥ `ANSWER_EVIDENCE_LIMIT`, ≤ 20) |
+| `ANSWER_MAX_CHUNKS_PER_VERSION` | var | `4` (0 = sin tope) |
 | `RAG_LOG_LEVEL` | var | `WARNING` |
 | `RETRIEVAL_MODE` | var | `hybrid` (`lexical`, `semantic`) |
 | `RETRIEVAL_RRF_K` | var | `60` |
@@ -319,14 +415,16 @@ campo, nunca con valores.
 | `EMBEDDING_URL` | var | `https://ai-gateway.vercel.sh/v1/embeddings` |
 | `EMBEDDING_TIMEOUT_SECONDS` | var | `10` |
 | `FOLLOWUP_STRATEGY` | var | `concat` (`none`, `rewrite`); `wrangler.jsonc`: `rewrite` |
-| `FOLLOWUP_REWRITE_MAX_TOKENS` | var | `256` (16..2048; solo `rewrite`) |
+| `FOLLOWUP_REWRITE_MAX_TOKENS` | var | `512` (16..2048; solo `rewrite`) |
+| `REWRITE_SHORT_MAX_WORDS` | var | `3` (0..50, 0 = desactivado; solo `rewrite`; reescritura en paralelo) |
+| `REWRITE_WEAK_MIN_CANDIDATES` | var | `4` (0..20 y ≤ candidatos, 0 = desactivado; solo `rewrite`; reescritura tras recuperación débil) |
 | `FOLLOWUP_REWRITE_TIMEOUT_SECONDS` | var | `8` (solo `rewrite`) |
 | `MIN_RELEVANCE` | var | vacío = desactivado (`0 < x ≤ 1`, coseno) |
 | `DB` | binding D1 | ausente ⇒ `503` |
 | `VECTORIZE` | binding Vectorize | ausente ⇒ ver `RETRIEVAL_MODE` |
 
 `wrangler.jsonc` declara `workers_dev: false`, `preview_urls: false`, las vars
-de modelo/modo, recuperación (`ANSWER_EVIDENCE_LIMIT=8`, `GENERATION_MAX_INPUT_CHARS=32000`, `FOLLOWUP_STRATEGY=rewrite`), `d1_databases` (`DB`, `database_name: unitropico`,
+de modelo/modo, recuperación (`ANSWER_EVIDENCE_LIMIT=8`, `ANSWER_CANDIDATE_LIMIT=16`, `ANSWER_MAX_CHUNKS_PER_VERSION=4`, `GENERATION_MAX_INPUT_CHARS=32000`, `GENERATION_REASONING_EFFORT=low`, `FOLLOWUP_STRATEGY=rewrite`, `FOLLOWUP_REWRITE_MAX_TOKENS=512`, `REWRITE_SHORT_MAX_WORDS=3`, `REWRITE_WEAK_MIN_CANDIDATES=4`), `d1_databases` (`DB`, `database_name: unitropico`,
 `database_id` **placeholder de ceros** a sustituir al crear la base,
 `migrations_dir: ../../infra/d1/migrations`) y `vectorize` (`VECTORIZE`,
 `index_name: unitropico-chunks-1536`, índice aún no creado). La misma clave
@@ -351,18 +449,19 @@ Métricas para la evaluación: cada `/answer` configurado emite en **INFO**
 (`RAG_LOG_LEVEL=INFO`):
 
 ```
-answer_metrics status=answered reason=- sources=3 retrieval_ms=41.0 generation_ms=1830.2 validation_ms=4.1 prompt_tokens=2510 completion_tokens=212 total_tokens=2722 followup_strategy=concat followup_used=concat followup_fallback=false rewrite_ms=- rewrite_tokens=- threshold=off below_threshold=false dropped_citations=0
+answer_metrics status=answered reason=- sources=3 retrieval_ms=41.0 generation_ms=1830.2 validation_ms=4.1 prompt_tokens=2510 completion_tokens=212 total_tokens=2722 followup_strategy=concat followup_used=concat followup_fallback=false rewrite_ms=- rewrite_tokens=- threshold=off below_threshold=false dropped_citations=0 retrieval_fused=false
 ```
 
-`retrieval_ms` excluye el rewrite (`rewrite_ms`); `generation_ms` cubre prompt + modelo; `validation_ms`, parser + citas +
+`retrieval_ms` excluye el rewrite de seguimiento (`rewrite_ms`) pero se solapa
+con él en la reescritura de preguntas cortas (ambas empiezan con la petición); `generation_ms` cubre prompt + modelo; `validation_ms`, parser + citas +
 revalidación. Los tokens vienen del `usage` del proveedor (`-` si no los
 reporta). En Workers el reloj solo avanza con E/S (mitigación de Spectre), así
-que las latencias reflejan sobre todo la E/S. **El contrato `/answer` v1 no
-lleva `usage` ni tiempos** (la API valida estrictamente y prohíbe campos
-extra): para medir costo desde el harness por HTTP habría que versionar el
-contrato a v2 (p. ej. un objeto `diagnostics` opcional en RAG y API a la vez);
-mientras tanto, el harness debe leer estos logs o ejecutar `AnswerService` en
-CPython, donde `AnswerResult.usage` está disponible.
+que las latencias reflejan sobre todo la E/S. **El cuerpo `/answer` no lleva
+`usage` ni tiempos** (la API valida estrictamente y prohíbe campos extra): los
+mismos números salen en las cabeceras `Server-Timing` y
+`X-Usage-Total-Tokens` (ver "Contrato HTTP"), construidas desde
+`AnswerResult.diagnostics` (`AnswerDiagnostics`, excluido de la igualdad del
+resultado).
 
 ## Organización
 
@@ -378,16 +477,21 @@ CPython, donde `AnswerResult.usage` está disponible.
   sobre `GatewayClient` y servicios; `retriever`/`catalog` explícitos (tests) tienen prioridad;
   `create_app` solo enlaza rutas.
 - `core/`: `settings.py` (validación) y `logger.py` (única dependencia transversal).
-- `domain/`: evidencia (`is_admissible`, `to_evidence`), respuesta, generación.
+- `domain/`: evidencia (`is_admissible`, `to_evidence`), respuesta
+  (`AnswerDiagnostics`), generación, `text.py` (plegado, stopwords y palabras
+  de contenido compartidas por `infra` y `services`).
 - `services/`: `RetrievalService`, `AnswerService` (depende del Protocol
   `EvidenceRetrieval`; cadena LCEL), `fusion.py` (`HybridRetriever`, RRF con
   `FusedCandidate`), `retriever.py` (`ChunkRetriever`), `chat_model.py`
   (`GeneratorChatModel`), `prompt.py` (`ChatPromptTemplate`), `quotes.py`
-  (`match_quote`).
+  (`match_quote`, `display_quote`), `small_talk.py` (`is_small_talk`),
+  `diversity.py` (`diversify`).
 - `infra/`: `gateway.py` (`GatewayClient`), `embeddings.py`
   (`GatewayEmbedder`), `d1.py` (puerto `D1Database`, `D1LexicalRetriever`,
   `D1EvidenceCatalog`), `vectorize.py` (puerto `VectorIndex`, `VectorizeIndex`,
-  `VectorRetriever`), `fts_query.py`, `fts_synonyms.py`, `workers_fetch.py` (adaptador del fetch de
+  `VectorRetriever`), `lexical_query.py` (consulta FTS5 del worker),
+  `fts_query.py` (copia de referencia, no usada), `fts_synonyms.py`,
+  `workers_fetch.py` (adaptador del fetch de
   Pyodide; convierte excepciones JS en `OSError`/`ValueError`).
 - `api/`: DTO Pydantic estrictos separados del dominio (`answer.py`,
   `retrieval.py`, `routes.py`).
@@ -484,6 +588,10 @@ módulos, 21 817 KiB sin comprimir (64 MiB de límite), 5 229 KiB gzip. `python_
 - Efecto en el corpus real de `ANSWER_EVIDENCE_LIMIT=8`, la expansión de
   sinónimos FTS, la tolerancia parcial de citas y el plegado de quotes: solo
   hay tests offline; falta medirlo con el harness.
+- Efecto real del prompt revisado, la reescritura de preguntas cortas
+  (`REWRITE_SHORT_MAX_WORDS`, `REWRITE_WEAK_MIN_CANDIDATES`), la diversidad por versión y los prefijos FTS5
+  en D1 remoto; coste/latencia extra de la reescritura en la mayoría de
+  preguntas; `GENERATION_REASONING_EFFORT=medium` sin evaluar.
 
 - `WorkersFetch` sobre `workers.fetch` real hacia el gateway (en workerd solo
   se verificó `self.env`, D1 local y las rutas sin generación).

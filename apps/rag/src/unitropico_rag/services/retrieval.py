@@ -38,6 +38,14 @@ def _semantic_score(document: object) -> float | None:
     return float(score)  # type: ignore[arg-type]
 
 
+def _lexical_hit(document: object) -> bool | None:
+    """Whether the lexical channel returned this document (None: not traced)."""
+    metadata = getattr(document, "metadata", None)
+    if not isinstance(metadata, dict) or "rank_lexical" not in metadata:
+        return None
+    return metadata["rank_lexical"] is not None
+
+
 class AsyncEvidenceCatalog(Protocol):
     """Read authoritative publication and provenance metadata on every query."""
 
@@ -103,6 +111,7 @@ class RetrievalService:
             )
             unique: list[ChunkCandidate] = []
             scores: list[float | None] = []
+            lexical: list[bool | None] = []
             seen: set[tuple[str, str, str]] = set()
             for document in documents:
                 candidate = document_candidate(document)
@@ -111,19 +120,23 @@ class RetrievalService:
                     seen.add(key)
                     unique.append(candidate)
                     scores.append(_semantic_score(document))
+                    lexical.append(_lexical_hit(document))
             phase = "catalog"
             entries: Mapping[str, RegistryEntry] | None = None
             if unique and isinstance(self._catalog, AsyncBatchEvidenceCatalog):
                 entries = await self._catalog.get_current_many(
                     [candidate.chunk_id for candidate in unique]
                 )
-            for candidate, score in zip(unique, scores, strict=True):
+            lexical_hits = 0 if any(hit is not None for hit in lexical) else None
+            for candidate, score, hit in zip(unique, scores, lexical, strict=True):
                 if entries is not None:
                     entry = entries.get(candidate.chunk_id)
                 else:
                     entry = await self._catalog.get_current(candidate.chunk_id)
                 if is_admissible(candidate, entry):
                     evidence.append(to_evidence(candidate, entry))  # type: ignore[arg-type]
+                    if hit and lexical_hits is not None:
+                        lexical_hits += 1
                     if score is not None:
                         relevance = (
                             score if relevance is None else max(relevance, score)
@@ -142,4 +155,5 @@ class RetrievalService:
             "evidence_found" if evidence else "abstained",
             tuple(evidence),
             relevance if evidence else None,
+            lexical_hits,
         )

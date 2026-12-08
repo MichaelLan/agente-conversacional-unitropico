@@ -101,11 +101,16 @@ class RetrievalResult:
     returned evidence, or None when no returned item carries one (lexical-only
     mode, failed semantic channel, or a retriever without fusion trace). It is
     internal: the HTTP contracts do not expose it.
+
+    ``lexical_hits`` counts returned items that the lexical (FTS5) channel
+    found, or is None when unknown (no fusion trace with a lexical channel).
+    Internal too: ``AnswerService`` uses it to spot weak retrieval.
     """
 
     status: Literal["unavailable", "abstained", "evidence_found"]
     evidence: tuple[Evidence, ...] = ()
     relevance: float | None = None
+    lexical_hits: int | None = None
 
 
 def _nonblank(value: object) -> bool:

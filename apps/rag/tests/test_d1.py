@@ -70,25 +70,36 @@ def test_lexical_unsearchable_question_skips_query():
 def test_lexical_operator_injection_is_inert():
     """FTS operators in the question are plain terms, not syntax."""
     hits = run(D1LexicalRetriever(seeded()).search('beca" OR NEAR(x*) -- ;', 5))
-    # "beca" also expands to "apoyo" (transport chunk), backfilled after.
-    assert [hit.chunk_id for hit in hits] == ["chunk-beca", "chunk-transporte"]
+    # "beca" also brings its corpus word "apoyo" (transport chunk).
+    assert {hit.chunk_id for hit in hits} == {"chunk-beca", "chunk-transporte"}
     exact = D1LexicalRetriever(seeded(), synonyms=None)
     assert [h.chunk_id for h in run(exact.search('beca" OR NEAR(x*) -- ;', 5))] == [
         "chunk-beca"
     ]
 
 
-def test_lexical_synonyms_backfill_after_exact_hits():
-    """Synonym-only hits come after exact hits; both queries are bound."""
+def test_lexical_synonyms_backfill_after_main_hits():
+    """Backfill-only hits come after the main query's hits; both are bound."""
     db = seeded()
-    hits = run(D1LexicalRetriever(db).search("¿Qué becas o beca hay?", 10))
-    assert [hit.chunk_id for hit in hits] == ["chunk-beca", "chunk-transporte"]
+    hits = run(D1LexicalRetriever(db).search("¿Qué auxilios hay?", 10))
     assert len(db.calls) == 2
     assert all(sql == SEARCH_CHUNKS_SQL for sql, _ in db.calls)
-    assert '"apoyo"' not in db.calls[0][1][0] and '"apoyo"' in db.calls[1][1][0]
-    assert [h.chunk_id for h in run(D1LexicalRetriever(db).search("beca", 1))] == [
-        "chunk-beca"
-    ]
+    main, expanded = db.calls[0][1][0], db.calls[1][1][0]
+    assert '"apoyo"*' in main and '"beneficio"*' not in main
+    assert '"benefici"*' in expanded
+    assert [hit.chunk_id for hit in hits] == ["chunk-transporte"]
+    both = run(D1LexicalRetriever(db).search("beca", 10))
+    assert {hit.chunk_id for hit in both} == {"chunk-beca", "chunk-transporte"}
+
+
+def test_lexical_stems_and_periods_on_real_fts5():
+    """Prefix stems match plurals; a period is a phrase; noise tokens are dropped."""
+    db = seeded()
+    hits = run(D1LexicalRetriever(db, synonyms=None).search("estudiante", 5))
+    assert [hit.chunk_id for hit in hits] == ["chunk-transporte"]
+    assert run(D1LexicalRetriever(db).search("¿son 1?", 5)) == []
+    hits = run(D1LexicalRetriever(db).search("cuanto es el almuerzo", 5))
+    assert hits[0].chunk_id == "chunk-beca"
 
 
 def test_lexical_without_expansion_runs_one_query():

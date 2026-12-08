@@ -1,15 +1,59 @@
 from typing import Literal, Protocol
+from urllib.parse import quote
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from unitropico_rag.domain.answer import (
     AbstentionReason,
+    AnswerDiagnostics,
     AnswerQuery,
     AnswerResult,
     ConversationTurn,
 )
+
+# Response headers read by apps/api (WP-R1); the JSON body stays contract v1.
+SERVER_TIMING = "Server-Timing"
+USAGE_TOTAL_TOKENS = "X-Usage-Total-Tokens"
+RETRIEVAL_QUESTION = "X-Retrieval-Question"
+# Bound on the decoded retrieval question carried in the header.
+MAX_HEADER_QUESTION_CHARS = 500
+
+
+def diagnostic_headers(diagnostics: AnswerDiagnostics | None) -> dict[str, str]:
+    """Encode phase timings, token totals and the retrieval question as headers.
+
+    - ``Server-Timing: rewrite;dur=12, retrieval;dur=340, generation;dur=2100,
+      validation;dur=5`` (integer milliseconds, only phases that ran).
+    - ``X-Usage-Total-Tokens: 5321`` (generation + rewrite), absent if unknown.
+    - ``X-Retrieval-Question``: percent-encoded UTF-8 (``quote(..., safe="")``,
+      ASCII only) of at most 500 code points, only when retrieval used a text
+      different from the student's question and no history (standalone
+      short-question or weak-retrieval rewrite); follow-ups never emit it.
+    """
+    if diagnostics is None:
+        return {}
+    headers: dict[str, str] = {}
+    phases = (
+        ("rewrite", diagnostics.rewrite_ms),
+        ("retrieval", diagnostics.retrieval_ms),
+        ("generation", diagnostics.generation_ms),
+        ("validation", diagnostics.validation_ms),
+    )
+    timing = ", ".join(
+        f"{name};dur={max(0, round(value))}"
+        for name, value in phases
+        if value is not None
+    )
+    if timing:
+        headers[SERVER_TIMING] = timing
+    if diagnostics.total_tokens is not None:
+        headers[USAGE_TOTAL_TOKENS] = str(diagnostics.total_tokens)
+    if diagnostics.retrieval_question:
+        text = diagnostics.retrieval_question[:MAX_HEADER_QUESTION_CHARS]
+        headers[RETRIEVAL_QUESTION] = quote(text, safe="")
+    return headers
 
 
 class AnswerPort(Protocol):
@@ -93,8 +137,13 @@ def create_answer_router(service: AnswerPort) -> APIRouter:
         response_model=AnswerResponse,
         responses={503: {"model": UnavailableResponse, "description": "Unavailable"}},
     )
-    async def answer(payload: AnswerRequest) -> AnswerResponse | JSONResponse:
-        """Answer with citations (200), abstain with a reason (200) or 503."""
+    async def answer(
+        payload: AnswerRequest, response: Response
+    ) -> AnswerResponse | JSONResponse:
+        """Answer with citations (200), abstain with a reason (200) or 503.
+
+        Diagnostics travel only in response headers (``diagnostic_headers``).
+        """
         result = await service.query(
             AnswerQuery(
                 question=payload.question,
@@ -104,9 +153,13 @@ def create_answer_router(service: AnswerPort) -> APIRouter:
                 ),
             )
         )
+        headers = diagnostic_headers(result.diagnostics)
         if result.status == "unavailable":
             body = UnavailableResponse(referral=result.referral or "")
-            return JSONResponse(status_code=503, content=body.model_dump())
+            return JSONResponse(
+                status_code=503, content=body.model_dump(), headers=headers
+            )
+        response.headers.update(headers)
         return AnswerResponse(
             status=result.status,
             answer=result.answer,

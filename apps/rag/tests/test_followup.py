@@ -259,7 +259,7 @@ def test_metrics_record_strategy_without_content(caplog):
     assert line.endswith(
         "followup_strategy=rewrite followup_used=rewrite followup_fallback=false "
         "rewrite_ms=1000.0 rewrite_tokens=5 threshold=off below_threshold=false "
-        "dropped_citations=0"
+        "dropped_citations=0 retrieval_fused=false"
     )
     for fragment in ("requisitos", "alimentación", "promedio", "Texto"):
         assert fragment not in caplog.text
@@ -353,7 +353,7 @@ def test_followup_and_threshold_settings():
     """Defaults: concat, threshold off; values parse; invalid ones are rejected."""
     defaults = Settings.from_mapping({"MIN_RELEVANCE": ""})
     assert defaults.followup_strategy == "concat" and defaults.min_relevance is None
-    assert (defaults.rewrite_max_tokens, defaults.rewrite_timeout_seconds) == (256, 8)
+    assert (defaults.rewrite_max_tokens, defaults.rewrite_timeout_seconds) == (512, 8)
     settings = Settings.from_mapping(
         {
             "FOLLOWUP_STRATEGY": "rewrite",

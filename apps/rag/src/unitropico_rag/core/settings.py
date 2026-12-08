@@ -1,7 +1,14 @@
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
 
 from unitropico_rag.domain.answer import FollowupStrategy
 from unitropico_rag.domain.generation import ReasoningEffort
@@ -27,6 +34,10 @@ ENV_NAMES: dict[str, str] = {
     "rewrite_max_tokens": "FOLLOWUP_REWRITE_MAX_TOKENS",
     "rewrite_timeout_seconds": "FOLLOWUP_REWRITE_TIMEOUT_SECONDS",
     "min_relevance": "MIN_RELEVANCE",
+    "rewrite_short_max_words": "REWRITE_SHORT_MAX_WORDS",
+    "rewrite_weak_min_candidates": "REWRITE_WEAK_MIN_CANDIDATES",
+    "candidate_limit": "ANSWER_CANDIDATE_LIMIT",
+    "max_chunks_per_version": "ANSWER_MAX_CHUNKS_PER_VERSION",
 }
 
 RetrievalMode = Literal["hybrid", "lexical", "semantic"]
@@ -64,10 +75,39 @@ class Settings(BaseModel):
     )
     embedding_timeout_seconds: float = Field(default=10, gt=0, le=60)
     followup_strategy: FollowupStrategy = "concat"
-    rewrite_max_tokens: int = Field(default=256, ge=16, le=2048)
+    rewrite_max_tokens: int = Field(default=512, ge=16, le=2048)
     rewrite_timeout_seconds: float = Field(default=8, gt=0, le=60)
     # Minimum cosine similarity (semantic channel); None disables the gate.
     min_relevance: float | None = Field(default=None, gt=0, le=1)
+    # Standalone questions with at most this many content words are also
+    # rewritten in parallel (``rewrite`` strategy only) and RRF-fused; 0
+    # disables.
+    rewrite_short_max_words: int = Field(default=3, ge=0, le=50)
+    # Longer standalone questions are rewritten only after a weak original
+    # retrieval: no lexical hit or fewer than this many candidates; 0 disables.
+    rewrite_weak_min_candidates: int = Field(default=4, ge=0, le=20)
+    # Candidates retrieved before diversity; None = min(20, 2 x evidence_limit).
+    candidate_limit: int | None = Field(default=None, ge=1, le=20)
+    # Evidence chunks per document version; 0 disables the cap.
+    max_chunks_per_version: int = Field(default=4, ge=0, le=20)
+
+    @model_validator(mode="after")
+    def _candidate_pool(self) -> Settings:
+        """Require a pool of at least ``evidence_limit`` and the weak minimum."""
+        if self.candidate_limit is not None and (
+            self.candidate_limit < self.evidence_limit
+        ):
+            raise ValueError("candidate_limit must be >= evidence_limit")
+        if self.rewrite_weak_min_candidates > self.retrieval_candidates:
+            raise ValueError("rewrite_weak_min_candidates exceeds the pool")
+        return self
+
+    @property
+    def retrieval_candidates(self) -> int:
+        """Return the effective candidate pool size for ``/answer``."""
+        if self.candidate_limit is not None:
+            return self.candidate_limit
+        return min(20, 2 * self.evidence_limit)
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, object]) -> Settings:
@@ -82,6 +122,11 @@ class Settings(BaseModel):
         try:
             return cls(**values)
         except ValidationError as error:
-            fields = sorted({str(item["loc"][0]) for item in error.errors()})
+            fields = sorted(
+                {
+                    str(item["loc"][0]) if item["loc"] else "settings"
+                    for item in error.errors()
+                }
+            )
         # Raised outside the handler so the value-bearing error is not chained.
         raise SettingsError(f"invalid settings: {', '.join(fields)}")

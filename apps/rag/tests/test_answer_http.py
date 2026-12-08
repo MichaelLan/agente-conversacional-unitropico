@@ -91,8 +91,8 @@ def test_answered():
         },
     )
     assert retriever.calls == [
-        ("¿Qué apoyos hay?", 24)
-    ]  # ANSWER_EVIDENCE_LIMIT 8 x oversampling 3
+        ("¿Qué apoyos hay?", 48)
+    ]  # candidates min(20, 2 x ANSWER_EVIDENCE_LIMIT 8) x oversampling 3
     body = json.loads(fetch.calls[0][1]["body"])
     assert body["model"] == "openai/gpt-6-luna"
     assert body["reasoning_effort"] == "low" and body["max_tokens"] == 2048
@@ -113,7 +113,7 @@ def test_history_reaches_model_but_not_retrieval():
     ]
     status, _ = post(app, {"question": "¿Y el plazo?", "history": history})
     assert status == 200
-    assert retriever.calls == [("¿Y el plazo?", 24)]
+    assert retriever.calls == [("¿Y el plazo?", 48)]
     user = json.loads(json.loads(fetch.calls[0][1]["body"])["messages"][1]["content"])
     assert user["historial"] == history
 
@@ -145,7 +145,8 @@ def test_abstained_no_evidence():
     [
         ({"status": "abstained", "answer": None, "citations": []}, "model_abstained"),
         ("no es json", "invalid_output"),
-        ({**VALID, "citations": []}, "invalid_output"),
+        ({**VALID, "citations": []}, "model_abstained"),
+        ({"status": "out_of_scope", "answer": None, "citations": []}, "out_of_scope"),
         (
             {**VALID, "citations": [{"chunk_id": "c1", "quote": "cita inventada x"}]},
             "invalid_citation",

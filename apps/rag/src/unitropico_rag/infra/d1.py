@@ -13,8 +13,8 @@ from math import isfinite
 from typing import Protocol
 
 from unitropico_rag.domain.evidence import ChunkCandidate, RankedChunk, RegistryEntry
-from unitropico_rag.infra.fts_query import build_fts5_query
-from unitropico_rag.infra.fts_synonyms import WELFARE_SYNONYMS, expand_fts5_query
+from unitropico_rag.infra.fts_synonyms import WELFARE_SYNONYMS, Expansion
+from unitropico_rag.infra.lexical_query import build_lexical_query
 
 # Keep batches within the documented json_each bound (queries.md §2.1).
 MAX_BATCH_IDS = 100
@@ -169,13 +169,16 @@ def chunk_candidate(row: Mapping[str, object]) -> ChunkCandidate:
 class D1LexicalRetriever:
     """Rank published chunks by FTS5 bm25 (lower is better).
 
-    Synonyms (``fts_synonyms``; ``synonyms=None`` disables them) only
-    *backfill*: FTS5 cannot weight single query terms, so a chunk matching a
-    rare synonym could outrank one matching the student's own word. When the
-    expansion adds terms, two bound queries run concurrently — the reference
-    query and the expanded one — and the result is the reference hits first,
-    then expanded-only hits in their own bm25 order, up to ``limit``. Scores
-    keep each query's native bm25 (trace only; fusion uses ranks).
+    The MATCH expression comes from ``build_lexical_query`` (stopwords, period
+    phrases, light stemming with prefix terms and welfare synonyms; see
+    ``infra/lexical_query.py``). ``synonyms=None`` disables the synonym table.
+    Backfill synonyms only *backfill*: FTS5 cannot weight single query terms,
+    so a chunk matching a rare related word could outrank one matching the
+    student's own words. When the expansion adds terms, two bound queries run
+    concurrently — the main query and the expanded one — and the result is
+    the main hits first, then expanded-only hits in their own bm25 order, up
+    to ``limit``. Scores keep each query's native bm25 (trace only; fusion
+    uses ranks).
     """
 
     def __init__(
@@ -183,7 +186,7 @@ class D1LexicalRetriever:
         db: D1Database,
         *,
         max_terms: int = 16,
-        synonyms: Mapping[str, tuple[str, ...]] | None = WELFARE_SYNONYMS,
+        synonyms: Mapping[str, Expansion] | None = WELFARE_SYNONYMS,
     ):
         """Receive the D1 binding, the FTS term cap and the synonym table."""
         if type(max_terms) is not int or max_terms < 1:
@@ -194,16 +197,15 @@ class D1LexicalRetriever:
         """Return up to ``limit`` hits; an unsearchable question returns []."""
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
-        base = build_fts5_query(question, max_terms=self._max_terms)
-        if base is None:
-            return []
-        expanded = expand_fts5_query(
+        query = build_lexical_query(
             question, max_terms=self._max_terms, synonyms=self._synonyms
         )
-        if expanded is None or expanded == base:
-            return await self._match(base, limit)
+        if query is None:
+            return []
+        if query.expanded is None:
+            return await self._match(query.primary, limit)
         exact, broad = await asyncio.gather(
-            self._match(base, limit), self._match(expanded, limit)
+            self._match(query.primary, limit), self._match(query.expanded, limit)
         )
         seen = {hit.chunk_id for hit in exact}
         backfill = [hit for hit in broad if hit.chunk_id not in seen]

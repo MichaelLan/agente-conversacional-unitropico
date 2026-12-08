@@ -2,7 +2,7 @@ import asyncio
 import json
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from math import isfinite
 from typing import Any, Protocol, get_args
@@ -13,9 +13,11 @@ from langchain_core.runnables import Runnable, RunnableLambda, RunnablePassthrou
 
 from unitropico_rag.core.logger import logger
 from unitropico_rag.domain.answer import (
+    PRE_GENERATION_REASONS,
     AbstentionReason,
     AnswerCandidate,
     AnswerCitation,
+    AnswerDiagnostics,
     AnswerQuery,
     AnswerResult,
     ConversationTurn,
@@ -33,7 +35,10 @@ from unitropico_rag.domain.generation import (
     TextGenerator,
     TokenUsage,
 )
+from unitropico_rag.domain.text import count_content_words, fold
 from unitropico_rag.services.chat_model import GeneratorChatModel, message_usage
+from unitropico_rag.services.diversity import diversify
+from unitropico_rag.services.fusion import reciprocal_rank_fusion
 from unitropico_rag.services.prompt import (
     DEFAULT_REFERRAL,
     REWRITE_SYSTEM_PROMPT,
@@ -41,14 +46,25 @@ from unitropico_rag.services.prompt import (
     build_answer_prompt,
     build_rewrite_prompt,
 )
-from unitropico_rag.services.quotes import match_quote
+from unitropico_rag.services.quotes import display_quote, match_quote
 from unitropico_rag.services.retrieval import AsyncEvidenceCatalog
+from unitropico_rag.services.small_talk import (
+    is_conversation_small_talk,
+    is_small_talk,
+)
 
 # concat rule: a question of at most this many whitespace-separated words is
 # treated as a follow-up and prefixed with the last user question of history.
 CONCAT_MAX_WORDS = 10
 # Same bound as RetrievalQuery.question.
 MAX_RETRIEVAL_CHARS = 500
+# Same bound as RetrievalQuery.limit.
+MAX_RETRIEVAL_LIMIT = 20
+# Standalone rewrite + extra retrieval must finish this many seconds after the
+# request starts; otherwise the original retrieval is used. Bounds the worst
+# case to about max(retrieval, 12 s) + generation (gateway timeout 20 s),
+# well under the API's 45 s service-binding timeout.
+EXPANSION_DEADLINE_SECONDS = 12.0
 
 
 class EvidenceRetrieval(Protocol):
@@ -131,13 +147,54 @@ class _Trace:
     rewrite_usage: TokenUsage | None = None
     threshold: str = "off"
     dropped_citations: int = 0
+    retrieval_started: float | None = None
+    retrieval_question: str | None = None
+    fused: bool = False
+    deadline: float = 0.0
 
 
-def _ms(start: float | None, end: float | None) -> str:
-    """Format a duration in milliseconds, or ``-`` when the phase did not run."""
+def _duration(start: float | None, end: float | None) -> float | None:
+    """Return a duration in milliseconds, or None when the phase did not run."""
     if start is None or end is None:
-        return "-"
-    return f"{(end - start) * 1000:.1f}"
+        return None
+    return (end - start) * 1000
+
+
+def _ms(value: float | None) -> str:
+    """Format an optional duration in milliseconds (``-`` when absent)."""
+    return "-" if value is None else f"{value:.1f}"
+
+
+def _sum_tokens(*usages: TokenUsage | None) -> int | None:
+    """Add the known ``total_tokens``; None when no usage reports one."""
+    totals = [u.total_tokens for u in usages if u and u.total_tokens is not None]
+    return sum(totals) if totals else None
+
+
+def fuse_results(
+    first: RetrievalResult, second: RetrievalResult, *, rrf_k: int = 60
+) -> RetrievalResult:
+    """RRF-fuse two evidence lists by chunk id (first list wins ties).
+
+    Used to combine retrieval with the student's question and with its
+    rewrite. ``relevance`` is the best known semantic score of either.
+    """
+    lists = [r.evidence for r in (first, second) if r.status == "evidence_found"]
+    if not lists:
+        return first
+    by_id = {}
+    for evidence in lists:
+        for item in evidence:
+            by_id.setdefault(item.chunk_id, item)
+    order = reciprocal_rank_fusion(
+        [[item.chunk_id for item in evidence] for evidence in lists], k=rrf_k
+    )
+    scores = [r.relevance for r in (first, second) if r.relevance is not None]
+    return RetrievalResult(
+        "evidence_found",
+        tuple(by_id[chunk_id] for chunk_id in order),
+        max(scores) if scores else None,
+    )
 
 
 def _count(value: int | None) -> str:
@@ -202,6 +259,35 @@ class AnswerService:
     original question plus history. ``min_relevance`` (None = off) abstains
     with ``no_evidence`` when the best semantic score of the evidence is
     below it; unscored evidence (no semantic channel) is not gated.
+
+    Standalone questions (no history, ``rewrite`` strategy) may also be
+    rewritten into corpus vocabulary and the rewrite retrieved and RRF-fused
+    with the original retrieval (``fuse_results``):
+
+    - short (``rewrite_short_max_words`` > 0, at most that many content
+      words): the rewrite runs concurrently with the original retrieval
+      (``followup_used=expand``);
+    - weak (``rewrite_weak_min_candidates`` > 0): the original retrieval runs
+      first and the rewrite only follows when it looks weak, i.e. no evidence,
+      no lexical (FTS5) hit or fewer than that many candidates
+      (``followup_used=expand_weak``).
+
+    Both paths must finish the rewrite and the extra retrieval within
+    ``expansion_deadline`` seconds of the request start; a failed, identical,
+    late or unretrievable rewrite keeps the original retrieval.
+
+    ``small_talk`` (a predicate; None disables) answers greetings, thanks,
+    goodbyes and "quién eres" with the ``small_talk`` abstention before any
+    retrieval or model call. With history, ``conversation_small_talk`` is
+    used instead (greetings, thanks and goodbyes only; None disables), so
+    follow-ups like "¿y qué más?" or "¿cómo funciona esto?" reach RAG.
+    Retrieval asks for ``candidate_limit`` items (default
+    ``evidence_limit``) and ``diversify`` keeps ``evidence_limit``: at most
+    ``max_per_version`` chunks per version (None = no cap) and the current
+    convocatoria ahead of an older competing version. Every result
+    carries ``AnswerDiagnostics`` (phase times, total tokens) for the HTTP
+    headers; the retrieval question is included only when the request had no
+    history (a standalone rewrite), so history-derived text never leaves.
     """
 
     def __init__(
@@ -221,6 +307,14 @@ class AnswerService:
         rewrite_timeout: float = 8.0,
         rewrite_system_prompt: str = REWRITE_SYSTEM_PROMPT,
         min_relevance: float | None = None,
+        rewrite_short_max_words: int = 0,
+        small_talk: Callable[[str], bool] | None = is_small_talk,
+        candidate_limit: int | None = None,
+        max_per_version: int | None = None,
+        rewrite_weak_min_candidates: int = 0,
+        conversation_small_talk: Callable[[str], bool]
+        | None = is_conversation_small_talk,
+        expansion_deadline: float = EXPANSION_DEADLINE_SECONDS,
     ) -> None:
         """Receive explicit ports and limits; absent ports never produce answers."""
         if (
@@ -229,6 +323,9 @@ class AnswerService:
             or not isfinite(rewrite_timeout)
             or not 0 < rewrite_timeout <= 60
             or not rewrite_system_prompt.strip()
+            or type(expansion_deadline) not in (int, float)
+            or not isfinite(expansion_deadline)
+            or not 0 < expansion_deadline <= 60
             or (
                 min_relevance is not None
                 and (
@@ -251,6 +348,23 @@ class AnswerService:
             or not 1 <= evidence_limit <= 20
             or not system_prompt.strip()
             or not referral.strip()
+            or type(rewrite_short_max_words) is not int
+            or not 0 <= rewrite_short_max_words <= 50
+            or (
+                candidate_limit is not None
+                and (
+                    type(candidate_limit) is not int
+                    or not evidence_limit <= candidate_limit <= MAX_RETRIEVAL_LIMIT
+                )
+            )
+            or (
+                max_per_version is not None
+                and (type(max_per_version) is not int or max_per_version < 1)
+            )
+            or type(rewrite_weak_min_candidates) is not int
+            or not 0
+            <= rewrite_weak_min_candidates
+            <= (candidate_limit or evidence_limit)
         ):
             raise ValueError("invalid answer service configuration")
         if generator is not None and not isinstance(generator, BaseChatModel):
@@ -261,6 +375,12 @@ class AnswerService:
         self._clock, self._timer = clock, timer
         self._strategy, self._min_relevance = followup_strategy, min_relevance
         self._rewrite_timeout = rewrite_timeout
+        self._short_words, self._small_talk = rewrite_short_max_words, small_talk
+        self._candidate_limit = candidate_limit or evidence_limit
+        self._max_per_version = max_per_version
+        self._weak_min = rewrite_weak_min_candidates
+        self._conversation_small_talk = conversation_small_talk
+        self._expansion_deadline = expansion_deadline
         self._rewrite_chain: Runnable[dict[str, Any], str] | None = None
         if rewriter is not None and followup_strategy == "rewrite":
             if not isinstance(rewriter, BaseChatModel):
@@ -304,7 +424,7 @@ class AnswerService:
             "abstained",
             reason=reason,
             referral=self._referral,
-            generation_attempted=reason != "no_evidence",
+            generation_attempted=reason not in PRE_GENERATION_REASONS,
             usage=usage,
         )
 
@@ -317,30 +437,123 @@ class AnswerService:
         if self._strategy == "none" or not query.history:
             return query.question
         if self._strategy == "rewrite" and self._rewrite_chain is not None:
-            trace.rewrite_started = self._timer()
-            try:
-                question = await self._rewrite(query, trace)
-            except Exception as error:  # Any rewrite failure falls back to concat.
-                if isinstance(error, GenerationError):
-                    code = error.code
-                elif isinstance(error, TimeoutError):
-                    code = "timeout"
-                elif isinstance(error, ValueError | TypeError | RecursionError):
-                    code = "invalid_output"
-                else:
-                    code = type(error).__name__
-                logger.warning("answer_rewrite_fallback error=%s", code)
-                trace.followup_fallback = True
-            else:
+            question = await self._try_rewrite(query, trace)
+            if question is not None:
                 trace.followup_used = "rewrite"
                 return question
-            finally:
-                trace.rewrite_ended = self._timer()
         combined = concat_question(query)
         if combined is None:
             return query.question
         trace.followup_used = "concat"
         return combined
+
+    async def _try_rewrite(self, query: AnswerQuery, trace: _Trace) -> str | None:
+        """Run the rewrite; on any failure log the code and return None."""
+        trace.rewrite_started = self._timer()
+        try:
+            return await self._rewrite(query, trace)
+        except Exception as error:  # Any rewrite failure falls back.
+            if isinstance(error, GenerationError):
+                code = error.code
+            elif isinstance(error, TimeoutError):
+                code = "timeout"
+            elif isinstance(error, ValueError | TypeError | RecursionError):
+                code = "invalid_output"
+            else:
+                code = type(error).__name__
+            logger.warning("answer_rewrite_fallback error=%s", code)
+            trace.followup_fallback = True
+            return None
+        finally:
+            trace.rewrite_ended = self._timer()
+
+    def _standalone_rewrite(self, query: AnswerQuery) -> bool:
+        """Whether a standalone question may be rewritten for retrieval."""
+        return (
+            not query.history
+            and self._strategy == "rewrite"
+            and self._rewrite_chain is not None
+        )
+
+    def _expands(self, query: AnswerQuery) -> bool:
+        """Whether a standalone question is short enough to rewrite in parallel."""
+        return (
+            self._standalone_rewrite(query)
+            and self._short_words > 0
+            and count_content_words(query.question) <= self._short_words
+        )
+
+    def _is_weak(self, result: RetrievalResult) -> bool:
+        """Whether available retrieval is weak enough to try a rewrite."""
+        if result.status == "unavailable":
+            return False
+        if result.status != "evidence_found" or not result.evidence:
+            return True
+        return result.lexical_hits == 0 or len(result.evidence) < self._weak_min
+
+    async def _retrieve(self, question: str) -> RetrievalResult:
+        """Query the retrieval port; any adapter exception is unavailable."""
+        try:
+            return await self._retrieval.query(  # type: ignore[union-attr]
+                RetrievalQuery(question=question, limit=self._candidate_limit)
+            )
+        except Exception as error:  # Port implementations may raise anything.
+            logger.warning("answer_retrieval_error error=%s", type(error).__name__)
+            return RetrievalResult("unavailable")
+
+    async def _extra_retrieval(
+        self, query: AnswerQuery, trace: _Trace, label: str
+    ) -> RetrievalResult | None:
+        """Rewrite the question and retrieve with it before ``trace.deadline``.
+
+        Returns None (original retrieval only) on a failed, identical, late or
+        unretrievable rewrite.
+        """
+        try:
+            async with asyncio.timeout_at(trace.deadline):
+                question = await self._try_rewrite(query, trace)
+                if question is None or fold(question) == fold(query.question):
+                    return None
+                result = await self._retrieve(question)
+        except TimeoutError:
+            logger.warning("answer_expand_deadline")
+            trace.followup_fallback = True
+            return None
+        if result.status == "unavailable":
+            logger.warning("answer_expand_retrieval_unavailable")
+            return None
+        trace.retrieval_question = question
+        trace.followup_used = label
+        return result
+
+    async def _expanded_retrieval(
+        self, query: AnswerQuery, trace: _Trace
+    ) -> RetrievalResult:
+        """Retrieve with the question and, concurrently, with its rewrite; fuse."""
+        # Original retrieval overlaps the rewrite: both start with the request.
+        trace.retrieval_started = trace.started
+        original, extra = await asyncio.gather(
+            self._retrieve(query.question),
+            self._extra_retrieval(query, trace, "expand"),
+        )
+        if original.status == "unavailable" or extra is None:
+            return original
+        trace.fused = True
+        return fuse_results(original, extra)
+
+    async def _weak_retrieval(
+        self, query: AnswerQuery, trace: _Trace
+    ) -> RetrievalResult:
+        """Retrieve with the question; rewrite and fuse only if it is weak."""
+        trace.retrieval_started = trace.started
+        original = await self._retrieve(query.question)
+        if not self._is_weak(original):
+            return original
+        extra = await self._extra_retrieval(query, trace, "expand_weak")
+        if extra is None:
+            return original
+        trace.fused = True
+        return fuse_results(original, extra)
 
     async def _rewrite(self, query: AnswerQuery, trace: _Trace) -> str:
         """Run the rewrite chain within ``rewrite_timeout`` seconds."""
@@ -423,16 +636,17 @@ class AnswerService:
             )
         except ValueError, TypeError, RecursionError:
             raise _Abstention("invalid_output", usage) from None
-        if candidate.status == "abstained":
+        if candidate.status != "answered":
             if candidate.answer is not None or candidate.citations:
                 raise _Abstention("invalid_output", usage)
+            if candidate.status == "out_of_scope":
+                raise _Abstention("out_of_scope", usage)
             raise _Abstention("model_abstained", usage)
-        if (
-            candidate.answer is None
-            or not candidate.answer.strip()
-            or not candidate.citations
-        ):
+        if candidate.answer is None or not candidate.answer.strip():
             raise _Abstention("invalid_output", usage)
+        if not candidate.citations:
+            # An uncited answer is unverifiable: treat it as the model abstaining.
+            raise _Abstention("model_abstained", usage)
         return {**state, "candidate": candidate, "usage": usage}
 
     async def _averify(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -484,7 +698,7 @@ class AnswerService:
                         section=chunk.section,
                         page_start=chunk.page_start,
                         page_end=chunk.page_end,
-                        quote=quote,
+                        quote=display_quote(quote),
                     )
                 )
         except Exception as error:  # Catalog adapter failure after generation.
@@ -504,26 +718,47 @@ class AnswerService:
         """Answer with verified citations, abstain with a reason, or be unavailable."""
         if not isinstance(query, AnswerQuery):
             raise TypeError("query must be AnswerQuery")
+        trace = _Trace(self._timer())
+        small_talk = (
+            self._conversation_small_talk if query.history else self._small_talk
+        )
+        if (
+            self._small_talk is not None
+            and small_talk is not None
+            and small_talk(query.question)
+        ):
+            result = self._abstain("small_talk")
+            self._log_metrics(result, trace)
+            return result
         if self._retrieval is None or self._chain is None or self._catalog is None:
             return self._unavailable("unconfigured")
-        trace = _Trace(self._timer())
         result = await self._answer(query, trace)
-        self._log_metrics(result, trace)
-        return result
+        diagnostics = self._log_metrics(result, trace)
+        # History-derived retrieval text (follow-up rewrite/concat) never
+        # leaves the worker: the API must not store it.
+        if not query.history and trace.retrieval_question not in (
+            None,
+            query.question,
+        ):
+            diagnostics = replace(
+                diagnostics, retrieval_question=trace.retrieval_question
+            )
+        return replace(result, diagnostics=diagnostics)
 
     async def _answer(self, query: AnswerQuery, trace: _Trace) -> AnswerResult:
         """Run retrieval, then the generation/validation chain."""
-        request = RetrievalQuery(
-            question=await self._retrieval_question(query, trace),
-            limit=self._evidence_limit,
-        )
-        try:
-            retrieval = await self._retrieval.query(request)  # type: ignore[union-attr]
-        except Exception as error:  # Port implementations may raise anything.
-            logger.warning("answer_retrieval_error error=%s", type(error).__name__)
-            return self._unavailable("retrieval")
-        finally:
-            trace.retrieved = self._timer()
+        trace.deadline = asyncio.get_running_loop().time() + self._expansion_deadline
+        if self._expands(query):
+            retrieval = await self._expanded_retrieval(query, trace)
+        elif self._weak_min > 0 and self._standalone_rewrite(query):
+            retrieval = await self._weak_retrieval(query, trace)
+        else:
+            question = await self._retrieval_question(query, trace)
+            trace.retrieval_question = question
+            # Retrieval starts when the (optional) follow-up rewrite ends.
+            trace.retrieval_started = trace.rewrite_ended or trace.started
+            retrieval = await self._retrieve(question)
+        trace.retrieved = self._timer()
         if retrieval.status == "unavailable":
             return self._unavailable("retrieval")
         if retrieval.status != "evidence_found" or not retrieval.evidence:
@@ -536,7 +771,14 @@ class AnswerService:
                 return self._abstain("no_evidence")
             else:
                 trace.threshold = "pass"
-        fitted = self._fit(query, retrieval.evidence)
+        evidence = diversify(
+            retrieval.evidence,
+            limit=self._evidence_limit,
+            question=f"{query.question} {trace.retrieval_question or ''}",
+            today=self._clock(),
+            max_per_version=self._max_per_version,
+        )
+        fitted = self._fit(query, evidence)
         if fitted is None:
             return self._unavailable("input_budget")
         content, sources = fitted
@@ -557,36 +799,45 @@ class AnswerService:
             logger.warning("answer_generation_error error=%s", type(error).__name__)
             return self._unavailable("generation", True)
 
-    def _log_metrics(self, result: AnswerResult, trace: _Trace) -> None:
-        """Log outcome, phase latencies and token counts; never request content."""
+    def _log_metrics(self, result: AnswerResult, trace: _Trace) -> AnswerDiagnostics:
+        """Log outcome, phase latencies and token counts; never request content.
+
+        Returns the same numbers as ``AnswerDiagnostics`` (without the
+        retrieval question) for the HTTP headers.
+        """
         end = self._timer()
         usage = trace.usage or TokenUsage()
+        diagnostics = AnswerDiagnostics(
+            rewrite_ms=_duration(trace.rewrite_started, trace.rewrite_ended),
+            retrieval_ms=_duration(trace.retrieval_started, trace.retrieved),
+            generation_ms=_duration(trace.chain_started, trace.generated or end),
+            validation_ms=_duration(trace.generated, end),
+            total_tokens=_sum_tokens(trace.usage, trace.rewrite_usage),
+        )
         logger.info(
             "answer_metrics status=%s reason=%s sources=%d retrieval_ms=%s "
             "generation_ms=%s validation_ms=%s prompt_tokens=%s "
             "completion_tokens=%s total_tokens=%s followup_strategy=%s "
             "followup_used=%s followup_fallback=%s rewrite_ms=%s rewrite_tokens=%s "
-            "threshold=%s below_threshold=%s dropped_citations=%d",
+            "threshold=%s below_threshold=%s dropped_citations=%d "
+            "retrieval_fused=%s",
             result.status,
             result.reason or "-",
             trace.sources,
-            _ms(
-                trace.started if trace.rewrite_ended is None else trace.rewrite_ended,
-                trace.retrieved,
-            ),
-            _ms(trace.chain_started, trace.generated or end)
-            if trace.chain_started is not None
-            else "-",
-            _ms(trace.generated, end),
+            _ms(diagnostics.retrieval_ms),
+            _ms(diagnostics.generation_ms),
+            _ms(diagnostics.validation_ms),
             _count(usage.prompt_tokens),
             _count(usage.completion_tokens),
             _count(usage.total_tokens),
             self._strategy,
             trace.followup_used,
             str(trace.followup_fallback).lower(),
-            _ms(trace.rewrite_started, trace.rewrite_ended),
+            _ms(diagnostics.rewrite_ms),
             _count(trace.rewrite_usage.total_tokens if trace.rewrite_usage else None),
             trace.threshold,
             str(trace.threshold == "below").lower(),
             trace.dropped_citations,
+            str(trace.fused).lower(),
         )
+        return diagnostics

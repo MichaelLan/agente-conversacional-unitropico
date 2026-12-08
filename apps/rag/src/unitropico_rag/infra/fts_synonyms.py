@@ -1,144 +1,106 @@
-"""Conservative Spanish synonym expansion for the FTS5 lexical channel.
+"""Spanish welfare vocabulary for the FTS5 lexical channel.
 
-Why: students ask for "becas" or "cómo me inscribo", while the institutional
-corpus says "apoyo socioeconómico", "estímulo", "auxilio", "inscripción" or
-"postulación". The lexical channel matches tokens exactly (``unicode61``, no
-stemming), so those questions miss relevant chunks. The semantic channel needs
-no expansion.
+Why: students write "becas", "cuánto pagan", "subsidio de comida" or "cómo me
+inscribo", while the institutional corpus says "apoyo socioeconómico",
+"valor", "monto", "TMC", "alimentación", "inscripción", "postulación" or
+"preregistro". The lexical channel matches tokens (``unicode61``, no stemming),
+so those questions miss the relevant chunks. The semantic channel needs no
+expansion.
 
-How (``expand_fts5_query``):
+Each trigger (a folded token of the question, *including* stopwords such as
+"cuánto" or "necesito") maps to an ``Expansion``:
 
-1. Build the base query with the unchanged reference builder
-   (``fts_query.build_fts5_query``, kept identical to ``infra/d1``).
-2. For every content token of the question (same NFKC tokenization, folding and
-   stopwords as the reference) whose folded form is a key of ``synonyms``, add
-   that key's expansions that are not already present (folded comparison),
-   in table order, up to ``max_synonyms`` extra terms.
-3. Append them as quoted terms joined with ``OR``. Expansions are fixed literals
-   from the table below, never user text, and are quoted with ``quote_term``,
-   so no FTS5 syntax can be injected.
+- ``primary``: the few corpus words that name the same thing. They join the
+  main query, so a chunk that says "valor del apoyo" competes on equal terms
+  with one containing the student's own word.
+- ``backfill``: broader related words. They only appear in the second,
+  expanded query, whose hits are appended after the main query's hits.
 
-Accents: ``chunks_fts`` uses ``unicode61 remove_diacritics 2`` (see
-``infra/d1/migrations/0001_initial.sql``), so "estímulo" also matches
-"estimulo" and vice versa; keys are stored folded (no accents, lowercase) and
-looked up with ``fold``. Plurals are listed explicitly because the tokenizer
-does not stem.
-
-The table is deliberately small and directional: generic words students use
-("beca", "ayuda") expand to the corpus vocabulary, while corpus words that are
-already specific ("apoyo") are not expanded, so they do not flood the query.
+Expansions are fixed literals from this table, never user text; the query
+builder (``infra/lexical_query.py``) quotes them like every other term.
+Accents: ``chunks_fts`` uses ``unicode61 remove_diacritics 2``, so
+"alimentación" also matches "alimentacion"; keys are folded (lowercase, no
+accents). The table is deliberately small and directional: generic student
+words expand to corpus vocabulary, specific corpus words do not flood the query.
 """
 
-import unicodedata
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 
-from unitropico_rag.infra.fts_query import (
-    _TOKEN,
-    SPANISH_STOPWORDS,
-    build_fts5_query,
-    fold,
-    quote_term,
+
+@dataclass(frozen=True)
+class Expansion:
+    """Corpus terms added for one trigger: main-query terms and backfill terms."""
+
+    primary: tuple[str, ...] = ()
+    backfill: tuple[str, ...] = ()
+
+
+def _group(triggers: Iterable[str], expansion: Expansion) -> dict[str, Expansion]:
+    """Map every folded trigger of a group to the same expansion."""
+    return dict.fromkeys(triggers, expansion)
+
+
+_MONEY = Expansion(
+    primary=("valor", "monto"),
+    backfill=("pesos", "transferencia", "TMC", "mensual"),
 )
-
-_FUNDING = (
-    "apoyo",
-    "apoyos",
-    "auxilio",
-    "auxilios",
-    "estímulo",
-    "estímulos",
-    "subsidio",
-    "subsidios",
-    "beneficio",
-    "beneficios",
+_FUNDING = Expansion(
+    primary=("apoyo",),
+    backfill=("auxilio", "estímulo", "subsidio", "beneficio", "socioeconómico"),
 )
-_ENROLMENT = (
-    "inscripción",
-    "inscripciones",
-    "inscribirse",
-    "postulación",
-    "postulaciones",
-    "postularse",
+_FOOD = Expansion(primary=("alimentación",), backfill=("alimentario", "almuerzo"))
+_ENROLMENT = Expansion(
+    primary=("inscripción", "postulación"),
+    backfill=("preregistro", "inscribirse", "postularse", "formulario"),
 )
-_REQUIREMENTS = ("requisito", "requisitos")
+_REQUIREMENTS = Expansion(
+    primary=("requisitos",), backfill=("condiciones", "criterios")
+)
+_DATES = Expansion(primary=("fechas", "cronograma"), backfill=("plazo", "plazos"))
 
-# Folded trigger -> expansions (natural spelling; matching is accent-insensitive).
-WELFARE_SYNONYMS: Mapping[str, tuple[str, ...]] = {
-    "beca": ("becas", *_FUNDING),
-    "becas": ("beca", *_FUNDING),
-    "ayuda": ("ayudas", "apoyo", "apoyos", "auxilio", "auxilios"),
-    "ayudas": ("ayuda", "apoyo", "apoyos", "auxilio", "auxilios"),
-    "inscribir": _ENROLMENT,
-    "inscribo": _ENROLMENT,
-    "inscribe": _ENROLMENT,
-    "inscribirme": _ENROLMENT,
-    "inscribirse": _ENROLMENT,
-    "inscripcion": _ENROLMENT,
-    "inscripciones": _ENROLMENT,
-    "postular": _ENROLMENT,
-    "postulo": _ENROLMENT,
-    "postularme": _ENROLMENT,
-    "postularse": _ENROLMENT,
-    "postulacion": _ENROLMENT,
-    "postulaciones": _ENROLMENT,
-    "requisito": _REQUIREMENTS,
-    "requisitos": _REQUIREMENTS,
-}
+# Folded trigger -> expansion (natural spelling; matching is accent-insensitive).
+WELFARE_SYNONYMS: Mapping[str, Expansion] = {
+    **_group(
+        (
+            "cuanto", "cuanta", "paga", "pagan", "pago", "pagos", "pagar",
+            "plata", "platica", "dinero", "giran", "giro",
+        ),
+        _MONEY,
+    ),
+    **_group(
+        (
+            "beca", "becas", "auxilio", "auxilios", "subsidio", "subsidios",
+            "bono", "bonos", "ayuda", "ayudas", "ayudita",
+        ),
+        _FUNDING,
+    ),
+    **_group(
+        (
+            "comida", "comidas", "almuerzo", "almuerzos", "alimento",
+            "alimentos", "refrigerio", "refrigerios", "mercado", "mercados",
+        ),
+        _FOOD,
+    ),
+    **_group(
+        (
+            "inscribir", "inscribo", "inscribe", "inscribirme", "inscribirse",
+            "inscripcion", "inscripciones", "aplicar", "aplico", "aplicacion",
+            "postular", "postulo", "postularme", "postularse", "postulacion",
+            "postulaciones", "registrarme", "registrarse", "registro",
+        ),
+        _ENROLMENT,
+    ),
+    **_group(
+        (
+            "requisito", "requisitos", "necesito", "necesita", "piden",
+            "pide", "exigen", "condicion", "condiciones",
+        ),
+        _REQUIREMENTS,
+    ),
+    **_group(("cuando", "fecha", "fechas", "plazo", "plazos"), _DATES),
+}  # fmt: skip
 
-# Extra terms on top of the base query's ``max_terms``.
+# Bounds on top of the main query's ``max_terms`` content terms.
+DEFAULT_MAX_PRIMARY = 6
 DEFAULT_MAX_SYNONYMS = 12
-
-
-def synonym_terms(
-    text: str,
-    *,
-    max_terms: int = 16,
-    max_synonyms: int = DEFAULT_MAX_SYNONYMS,
-    synonyms: Mapping[str, tuple[str, ...]] = WELFARE_SYNONYMS,
-    stopwords: frozenset[str] = SPANISH_STOPWORDS,
-) -> list[str]:
-    """Return the expansion terms for ``text`` (not including its own tokens).
-
-    Only the first ``max_terms`` content tokens (those kept by the reference
-    builder) trigger expansions; at most ``max_synonyms`` terms are returned.
-    """
-    if not isinstance(text, str):
-        raise TypeError("text must be str")
-    if type(max_synonyms) is not int or max_synonyms < 0:
-        raise ValueError("max_synonyms must be a non-negative integer")
-    tokens: list[str] = []
-    seen: set[str] = set()
-    for token in _TOKEN.findall(unicodedata.normalize("NFKC", text)):
-        key = fold(token)
-        if key not in seen:
-            seen.add(key)
-            tokens.append(key)
-    content = [key for key in tokens if key not in stopwords][:max_terms]
-    extra: list[str] = []
-    for key in content:
-        for term in synonyms.get(key, ()):
-            folded = fold(term)
-            if folded in seen:
-                continue
-            if len(extra) == max_synonyms:
-                return extra
-            seen.add(folded)
-            extra.append(term)
-    return extra
-
-
-def expand_fts5_query(
-    text: str,
-    *,
-    max_terms: int = 16,
-    max_synonyms: int = DEFAULT_MAX_SYNONYMS,
-    synonyms: Mapping[str, tuple[str, ...]] | None = WELFARE_SYNONYMS,
-) -> str | None:
-    """Return the reference OR query plus quoted synonym terms (None if empty)."""
-    base = build_fts5_query(text, max_terms=max_terms)
-    if base is None or not synonyms:
-        return base
-    extra = synonym_terms(
-        text, max_terms=max_terms, max_synonyms=max_synonyms, synonyms=synonyms
-    )
-    return " OR ".join([base, *(quote_term(term) for term in extra)])
