@@ -5,10 +5,13 @@ de preguntas contra el contrato HTTP del RAG (`POST /retrieval/query`,
 `POST /answer`; o la API: `/retrieval/query`, `/chat`) y calcula métricas por
 ítem, por categoría y por split.
 
-> **Estado (2026-11-18): no hay resultados de evaluación.** El dataset es un
-> **borrador sin validar** (`validated: false` en los 55 ítems) y el RAG no
-> tiene todavía el corpus indexado (D1 remota, Vectorize y gateway no
-> existen). Los informes en `reports/` etiquetados `smoke-…-NOT-A-RESULT` solo
+> **Estado (2026-12-07): no hay resultados de evaluación del harness.** El dataset es un
+> **borrador sin validar** (`validated: false` en los 66 ítems). El RAG ya está
+> desplegado con el corpus indexado (7 documentos, 436 chunks; `docs/DEPLOYED.md`),
+> pero el harness aún no se ha ejecutado contra producción: las únicas cifras
+> existentes son auditorías manuales del chat (45 consultas: 72,5 % buenas antes y
+> 82,5 % tras el despliegue del 2026-12-07; small talk 2/2, fuera de alcance 3/3;
+> p50 4,1 s, p90 7,6 s), que **no** sustituyen la evaluación con dataset validado. Los informes en `reports/` etiquetados `smoke-…-NOT-A-RESULT` solo
 > demuestran que el harness funciona de punta a punta contra
 > `pywrangler dev --local` con un chunk sintético; sus cifras no significan nada.
 
@@ -55,7 +58,7 @@ degrada a léxico si falta Vectorize, ver `apps/rag/README.md`): revisar el log
   hasta 3 veces respetando `Retry-After` (límite de la API: 20 peticiones/60 s por IP).
 - `document_map.json` ya lleva `document_ids`, `version_ids` y títulos exactos de D1
   (`docs/DEPLOYED.md`). `blk-001`/`blk-002` se desbloquearon (hay texto en las 216
-  páginas) y se añadieron 8 candidatas coloquiales `col-001..008` (dev, sin validar).
+  páginas) y se añadieron 11 candidatas coloquiales `col-001..011` (dev, sin validar); `col-009..011` ("requisitos renta joven", "descuento en matrícula", "becas?") son regresiones detectadas en producción, igual que `in-024` y `blk-001` (anotadas en `notes`).
   Campo opcional `expected_reason` (p. ej. `small_talk`, `out_of_scope`; contrato v1.1)
   en ítems `abstain`; se copia al informe de `answer`.
 - Los informes `reports/*-NOT-A-RESULT.*` están en `.gitignore`.
@@ -65,7 +68,7 @@ degrada a léxico si falta Vectorize, ver `apps/rag/README.md`): revisar el log
 - Esquema: [`datasets/schema.md`](datasets/schema.md). Candidatas:
   [`datasets/candidates.jsonl`](datasets/candidates.jsonl). Mapa de documentos:
   [`datasets/document_map.json`](datasets/document_map.json).
-- 55 candidatas redactadas como preguntas de estudiante, todas
+- 55 candidatas base (más 11 `col-*` solo dev, 66 en total) redactadas como preguntas de estudiante, todas
   `source: "draft_from_corpus"`, `validated: false`:
 
   | Categoría | dev | test | Total |

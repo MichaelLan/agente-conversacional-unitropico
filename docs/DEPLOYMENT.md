@@ -1,6 +1,6 @@
 # Runbook de despliegue (Cloudflare)
 
-Estado: **preparado, no ejecutado**. Nada de lo que sigue se ha corrido contra una cuenta. Redactado el 2026-11-19. Prevalece `docs/IMPLEMENTATION_STATUS.md` si discrepan.
+Estado: **ejecutado** (2026-11-20 y actualización 2026-12-07/08); este runbook sirve para reproducir o recrear el despliegue. Lo realmente creado está en `docs/DEPLOYED.md`. Redactado el 2026-11-19. Prevalece `docs/IMPLEMENTATION_STATUS.md` si discrepan.
 
 Política: nada se crea en remoto sin autorización explícita del usuario (`infra/README.md`). Cada comando con `--remote`, `create`, `secret put` o `deploy` de este documento es **remoto**.
 
@@ -81,9 +81,9 @@ npx wrangler@4.165.0 vectorize info unitropico-chunks-1536
 - [ ] `list-metadata-index` muestra `version_id` y `document_id` antes de subir ningún PDF (los vectores insertados antes de crear el índice de metadatos no aparecen en él).
 - [ ] Dimensión 1536 coincide con `EMBEDDING_DIMENSIONS` de rag e ingesta. La dimensión no se puede cambiar después.
 
-### 2.4 Rate limiting (`namespace_id` 1001 y 1002)
+### 2.4 Rate limiting (`namespace_id` 1001 a 1004)
 
-`apps/api/wrangler.jsonc` usa `CHAT_LIMITER` (1001, 10/60 s) y `RETRIEVAL_LIMITER` (1002, 30/60 s). El id debe ser **único en la cuenta**: dos bindings con el mismo id comparten contadores.
+`apps/api/wrangler.jsonc` usa `CHAT_LIMITER` (1001, 20/60 s), `RETRIEVAL_LIMITER` (1002, 30/60 s), `ADMIN_AUTH_LIMITER` (1003, 10/60 s) y `FEEDBACK_LIMITER` (1004, 30/60 s). El id debe ser **único en la cuenta**: dos bindings con el mismo id comparten contadores.
 
 - [ ] Si la cuenta es nueva y no tiene otros Workers con `ratelimits`, no chocan. Si tiene otros, revisa sus `wrangler.jsonc` (no hay comando de Wrangler para listar namespaces; no verificado que exista otro modo). Si hay colisión, cambia los ids en `apps/api/wrangler.jsonc`.
 
@@ -98,7 +98,7 @@ npx wrangler@4.165.0 d1 migrations apply unitropico --remote
 npx wrangler@4.165.0 d1 execute unitropico --remote --command "SELECT name FROM sqlite_master WHERE type IN ('table','view') ORDER BY name"
 ```
 
-- [ ] `0001_initial.sql` aplicada (pide confirmación).
+- [ ] `0001_initial.sql` y `0002_usage_analytics.sql` aplicadas (piden confirmación; la 0002 crea `chat_interactions`, `chat_feedback`, `faq_entries`, `faq_signature_aliases`, `maintenance_runs`).
 - [ ] La consulta lista `documents`, `document_versions`, `chunks`, `chunks_fts`, `processing_events`, `text_corrections`, `v_chunk_registry`.
 - Wrangler resuelve `unitropico` por `database_name` del `wrangler.jsonc` del directorio actual; por eso se ejecuta desde `apps/api` con el `database_id` ya sustituido.
 
@@ -147,14 +147,14 @@ cd ../web && pnpm install --frozen-lockfile && pnpm build && npx wrangler@4.165.
 
 - [ ] Cada `--dry-run` previo pasa (ya verificado el 2026-11-19; repetir tras pegar `database_id`).
 - [ ] Si los secrets aún no están puestos, hacerlos ahora (sección 4) y no hace falta redesplegar: los secrets aplican a una nueva versión automáticamente.
-- [ ] La URL pública queda en `https://unitropico-web.<subdominio>.workers.dev` (solo la web tiene `workers_dev: true`).
+- [ ] La URL pública es el Custom Domain `https://unitropico.michaellan.dev` (y `workers_dev` de la web, hasta proteger `/admin` con Cloudflare Access); solo la web es pública.
 - Nota: los Python Workers y Workflows están en beta; el primer deploy puede tardar y fallar en arranque (límite de 1 s de inicio). Si falla, revisa el mensaje y no reintentes a ciegas.
 
 ## 6. Precarga de la caché OCR en R2 (ANTES de subir PDF)
 
 Objetivo: que el Workflow encuentre el OCR ya hecho en `ocr/{sha256}/firecrawl-parse-v2-ocr-v1-p1000.json` y **no pague Firecrawl otra vez** (`OCR_VERSION` y `OCR_MAX_PAGES` forman parte de la clave).
 
-- [ ] Ejecutar (offline) `evaluations/ocr/assemble_cache.py` para generar `evaluations/ocr/.artifacts/ingestion-cache-v1/` y su `upload-plan.md`. **Hoy ese directorio no existe**: depende de que el usuario ejecute antes el OCR selectivo de 106 créditos (`selective_send.py send --confirm-credits 106 --env-file .env`) y de la auditoría de las páginas nuevas. Ver `evaluations/ocr/README.md`.
+- [ ] Ejecutar (offline) `evaluations/ocr/assemble_cache.py` para generar `evaluations/ocr/.artifacts/ingestion-cache-v1/` y su `upload-plan.md`. La caché final v2 (`ingestion-cache-v2/`) ya se generó y se subió a R2 (ver `docs/DEPLOYED.md`); el comando de esta línea es el histórico v1.
 - [ ] Revisar `upload-plan.md` y ejecutar los comandos que lista (no se reproducen aquí para no divergir). Su forma esperada, con `--remote` explícito porque `r2 object put` acepta `--local` y `--remote` y no se verificó cuál es el valor por defecto:
 
 ```sh
@@ -174,12 +174,12 @@ npx wrangler@4.165.0 r2 object put "unitropico-documents/ocr/<sha256>/firecrawl-
 4. [ ] Revisar el texto extraído página a página. Corrección conocida: Res. 00137 p. 18 dice "igual a 3.0" y debe decir "igual o superior a 3.0": añadir corrección literal (la versión pasa a reproceso necesario).
 5. [ ] Documentos con páginas faltantes (Convocatoria 2026-1, 15 páginas) no se publican hasta tener su OCR.
 6. [ ] Rellenar vigencia (`effective_from`, `effective_until`) y sustitución donde corresponda.
-7. [ ] Publicar solo las versiones revisadas. Las FAQ de la web siguen siendo de ejemplo (`FAQ_IS_PLACEHOLDER=true`); no hay FAQs institucionales validadas.
+7. [ ] Publicar solo las versiones revisadas. La FAQ de la web es dinámica (semilla de 8 entradas + auto-publicación desde las preguntas registradas); no hay FAQs institucionales validadas.
 
 ## 8. Smoke tests
 
 ```sh
-WEB=https://unitropico-web.<subdominio>.workers.dev
+WEB=https://unitropico.michaellan.dev
 
 curl -i  $WEB/api/health                                   # 200 {"status":"ok"}
 curl -i  $WEB/api/admin/documents                          # 401 sin token
@@ -192,7 +192,8 @@ curl -i  $WEB/api/retrieval/query                          # 404: la web no expo
 - [ ] `/api/health` 200.
 - [ ] `/api/admin/*` sin token: 401 (con `ADMIN_TOKEN` sin configurar: 503).
 - [ ] `/api/chat` devuelve `status: answered` con `citations` (si ninguna versión está publicada, esperable `abstained` con `reason: no_evidence`).
-- [ ] 11 peticiones seguidas a `/api/chat` en 60 s producen 429 `rate_limited` (cuota 10/60 s).
+- [ ] 21 peticiones seguidas a `/api/chat` en 60 s producen 429 `rate_limited` (cuota 20/60 s).
+- [ ] `GET /api/faq` 200 (con ETag), `POST /api/feedback` 204 con un `X-Interaction-Id` válido y `GET /api/sources/<version_id>` devuelve el PDF (la web enlaza las citas).
 - [ ] Probar el chat desde el navegador y en móvil (la PWA no se ha verificado en dispositivos reales).
 
 ## 9. Logs, observabilidad y rollback
@@ -232,16 +233,16 @@ npx wrangler@4.165.0 rollback <version-id> --name unitropico-api -m "motivo"
 - Versión de uv: README de ingesta y de investigación usan 0.13.9; README raíz y de api/rag, 0.13.7. Este runbook usa 0.13.9 (la usada en el dry-run).
 - Wrangler no está fijado en ningún manifiesto; pywrangler usa la última 4.x.
 - `infra/vectorize/README.md` usa `--propertyName`; la página de metadata filtering usa `--property-name`. Aquí se usa `--propertyName` (el de `--help` 4.165.0).
-- `evaluations/ocr/.artifacts/ingestion-cache-v1/` y `upload-plan.md` no existen todavía.
+- La caché vigente es `ingestion-cache-v2/` (ya subida); `ingestion-cache-v1/` no se usa.
 
 ## 12. No verificado
 
-- Ningún comando remoto se ha ejecutado: login, creación de D1/R2/Vectorize, migraciones remotas, secrets, deploy, rollback y `tail`.
+- Ejecutados en producción: creación de D1/R2/Vectorize, migraciones, secrets y deploy. No ejecutados: rollback y `workflows instances list`.
 - La sintaxis se contrastó con `wrangler --help` 4.165.0 local, no con una lectura de las páginas oficiales actuales (las URLs de arriba son las referencias a confirmar).
-- Vectorize real (forma del retorno de `query`, filtros), gateway real (chat y embeddings), Firecrawl desde el Worker, transporte API -> RAG por service binding, bindings reales de D1/R2/Workflow desde Python, límites reales de producción (1 MiB por paso de Workflow, CPU, memoria, arranque de 1 s), tope de sentencias D1 por `batch`.
-- Que `namespace_id` 1001/1002 estén libres en la cuenta.
+- Verificados en producción: Vectorize, gateway (chat y embeddings), service binding y bindings D1/R2/Workflow. Sin verificar: Firecrawl desde el Worker (se usó la caché R2), límites extremos de producción (1 MiB por paso de Workflow, CPU, memoria) y tope de sentencias D1 por `batch`.
+- Que `namespace_id` 1001-1004 estén libres en la cuenta.
 - Que `r2 object put` por defecto escriba en remoto: por eso se pasa `--remote`.
 - Que pywrangler deploy ejecute migraciones o cree recursos (no lo hace según el dry-run; no se probó un deploy real).
 - Comportamiento de `wrangler secret put` sobre un Worker inexistente y de `workflows instances list`.
 - Cloudflare Access sobre `/admin/*` sigue pendiente: el panel está protegido solo por `ADMIN_TOKEN`.
-- PWA y render en dispositivos reales; evaluación RAG sin resultados (dataset de 55 preguntas sin validar).
+- PWA y render en dispositivos reales; evaluación RAG sin resultados (dataset de 66 preguntas sin validar).

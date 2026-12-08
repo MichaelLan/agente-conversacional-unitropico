@@ -4,7 +4,7 @@ Proyecto de tesis de la Maestría en Inteligencia Artificial de la Universidad d
 La Salle: asistente que orienta sobre Fomento Socioeconómico de Bienestar
 Universitario de Unitrópico, respondiendo solo con evidencia institucional citada
 y absteniéndose (con derivación a Bienestar) cuando no la hay.
-**En desarrollo: no está desplegado ni es un asistente operativo.**
+**Desplegado como piloto de tesis** en https://unitropico.michaellan.dev (ver [docs/DEPLOYED.md](docs/DEPLOYED.md)); el RAG aún no tiene evaluación con dataset validado ni revisión legal de privacidad.
 
 El estado vigente, los conteos de tests, decisiones, contratos y pendientes viven
 en [docs/IMPLEMENTATION_STATUS.md](docs/IMPLEMENTATION_STATUS.md); prevalece sobre
@@ -17,13 +17,13 @@ Proyectos autónomos: cada uno tiene su manifiesto y lockfile; no hay workspace,
 
 | Proyecto | Estado |
 | --- | --- |
-| [`apps/web`](apps/web/README.md) | Chat público Vue 3 + Nuxt UI (FAQ de ejemplo, citas, PWA) y panel `/admin/`; implementado, probado con API falsa |
-| [`apps/api`](apps/api/README.md) | FastAPI en Python Worker: `/chat`, `/retrieval/query`, `/admin/*` y rate limiting; implementado, bindings reales no verificados |
-| [`apps/rag`](apps/rag/README.md) | FastAPI en Python Worker: recuperación híbrida FTS5 + Vectorize, respuesta con citas validadas y abstención; implementado, Vectorize y gateway reales no verificados |
-| [`workers/ingestion`](workers/ingestion/README.md) | Python Worker + Workflow (OCR, chunking, embeddings, indexado; nunca publica); implementado con fakes y workerd local parcial |
-| [`infra`](infra/README.md) | Esquema D1 (migraciones, FTS5, estados) verificado con SQLite/D1 local; Vectorize solo diseñado; nada creado en remoto |
+| [`apps/web`](apps/web/README.md) | Chat público Vue 3 + Nuxt UI (FAQ dinámica, valoraciones, citas con PDF, PWA) y panel `/admin/` (revisión, FAQ, analítica); desplegado |
+| [`apps/api`](apps/api/README.md) | FastAPI en Python Worker: `/chat`, `/faq`, `/feedback`, `/sources`, `/admin/*`, registro anonimizado y rate limiting; desplegado |
+| [`apps/rag`](apps/rag/README.md) | FastAPI en Python Worker: recuperación híbrida FTS5 + Vectorize, respuesta con citas validadas y abstención; desplegado |
+| [`workers/ingestion`](workers/ingestion/README.md) | Python Worker + Workflow (OCR, chunking, embeddings, indexado; nunca publica); desplegado (corpus de 7 documentos procesado) |
+| [`infra`](infra/README.md) | Esquema D1 (migraciones, FTS5, estados) verificado con SQLite/D1 local; D1, R2 y Vectorize creados en producción |
 | [`evaluations/ocr`](evaluations/ocr/README.md) | Herramientas y evidencia del OCR (Firecrawl y Azure); corpus bloqueado para publicación hasta revisión humana |
-| [`evaluations/rag`](evaluations/rag/README.md) | Harness de evaluación implementado; sin resultados (dataset borrador sin validar) |
+| [`evaluations/rag`](evaluations/rag/README.md) | Harness de evaluación implementado; sin resultados (66 candidatas sin validar) |
 | [`tests/integration`](tests/integration/README.md) | Pruebas API→RAG en CPython (ASGI en memoria, D1 como SQLite) |
 
 ## Ejecutar localmente
@@ -88,18 +88,13 @@ secrets.
 | `evaluations-rag.yml` | `evaluations/rag` |
 | `integration.yml` | `tests/integration` (también `apps/{api,rag}/src/**`, `infra/d1/**`) |
 
-Solo se ha registrado ejecución en GitHub de `api`, `rag` y `web` (según el estado
-de implementación); los demás no se han ejecutado allí. No hay pywrangler/workerd
+El despliegue es manual (ver `docs/DEPLOYMENT.md`); el estado de las ejecuciones en GitHub no se ha revisado en la última ronda. No hay pywrangler/workerd
 en CI. No marques estos workflows filtrados como checks obligatorios sin un gate
 agregador que se ejecute siempre.
 
 ## No verificado
 
-Despliegue real y recursos de Cloudflare (D1/R2/Workflows/Vectorize remotos),
-Vectorize real, gateway de IA real (inferencia y embeddings), service binding y
-rate limit reales, Firecrawl desde el Worker de ingesta, dispositivos iOS/Android
-reales y CSP en navegador. No hay evaluación con resultados ni FAQs
-institucionales verificadas. El corpus OCR (`documents/` y
+Dispositivos iOS/Android reales; calidad medida con un dataset validado (no hay evaluación con resultados ni FAQs institucionales verificadas; solo auditorías manuales del chat: 82,5 % de respuestas buenas en 45 consultas); Cloudflare Access sobre `/admin` (hoy solo `ADMIN_TOKEN`); contacto y política de privacidad de la institución y revisión legal. El corpus OCR (`documents/` y
 `evaluations/ocr/.artifacts/`, ignorados por Git) requiere revisión humana antes
 de publicarse.
 
@@ -110,6 +105,7 @@ de publicarse.
 | [`ARQUITECTURA.md`](ARQUITECTURA.md) | Fuente de intención |
 | [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) | Estado actual, traspaso, decisiones, contratos y pendientes |
 | [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) | Runbook de despliegue |
+| [`docs/DEPLOYED.md`](docs/DEPLOYED.md) | Estado real en producción: recursos, versiones y smoke tests |
 | [`docs/research/langchain-evaluation.md`](docs/research/langchain-evaluation.md) | LangChain en Workers |
 | [`docs/research/python-workflows-bindings.md`](docs/research/python-workflows-bindings.md) | Python Workflows y bindings |
 | [`docs/research/ocr-alternatives.md`](docs/research/ocr-alternatives.md) | Alternativas OCR |

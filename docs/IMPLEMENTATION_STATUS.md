@@ -1,6 +1,6 @@
 # Estado de implementación
 
-Estado ACTUAL y compacto para retomar el proyecto. Fuente de intención: `ARQUITECTURA.md`. Este archivo prevalece sobre cualquier "estado observado" de otros documentos. El detalle de cada contrato y componente está en el README de su proyecto. Última actualización: 2026-11-20.
+Estado ACTUAL y compacto para retomar el proyecto. Fuente de intención: `ARQUITECTURA.md`. Este archivo prevalece sobre cualquier "estado observado" de otros documentos. El detalle de cada contrato y componente está en el README de su proyecto. Última actualización: 2026-12-07.
 
 ## 0. Cómo trabajar en este proyecto (OBLIGATORIO)
 
@@ -12,42 +12,43 @@ Estado ACTUAL y compacto para retomar el proyecto. Fuente de intención: `ARQUIT
 
 ## 1. Traspaso actual
 
-- Último commit: `630c26e`; 31 commits por delante de `origin/main`, **sin push**.
-- **Sin commitear** (ronda OCR alternativo/Azure): `evaluations/ocr/{alt_ocr.py, alt_ocr_v2.py, final_sources.py, final_corrections.py, prepare_alt_v2.py, pyproject.toml, README.md, tests/test_alt_ocr*.py}`, `evaluations/ocr/reports/{alt-ocr-pilot-v1-comparison.*, alt-ocr-v2-audit.*, selective-ocr-v1-audit.*}`, `docs/research/ocr-alternatives.md`. Commits propuestos: `feat(ocr): add Azure OCR v2 pipeline and audits` y `docs: consolidate status`. **No commitear `evaluations/rag/reports/`** (salidas de humo).
-- **Caché final y semillas listas** (2026-11-20): `evaluations/ocr/.artifacts/ingestion-cache-v2/` (7 JSON con la clave de `ocr_key()`, `upload-plan.md`) y `.artifacts/corrections-seed-v1/` (128 correcciones validadas con el código real de la ingesta sobre texto preparado: 98 literales, 18 reformuladas en 30 por tablas HTML→Markdown, 4 omitidas por estar en cabeceras que la ingesta elimina; `page_overrides.json` con DT p54 marcado `requires_human_verification`). Registro tras desplegar con `evaluations/ocr/seed_admin.py` (dry-run por defecto; `--apply --override-verified` o `--no-overrides`). `.artifacts/` y `documents/` NO están en git: respaldarlos. Limitación conocida: `workers/ingestion/services/tables.py` descarta `<caption>` (títulos de tabla); M-IP-36 p47/p67 se resolvieron con una línea de título.
-- **Cloudflare Workers Paid comprado (2026-11-20, 5 USD/mes; el excedente se cobra)**: ser muy cuidadoso con el gasto; estimar consumo antes de cada paso con coste y pedir autorización para despliegue y creación de recursos.
-- **DESPLEGADO (2026-11-20)** en https://unitropico-web.michaellan-eng.workers.dev (ver `docs/DEPLOYED.md`): D1 `unitropico` (`af5162b0-ce3d-4669-97dc-a82dad02c4d8`, migración aplicada), R2 `unitropico-documents` (caché OCR de los 7 documentos subida), Vectorize `unitropico-chunks-1536` (vacío), Workers ingestion/rag/api (sin URL pública) y web. Secrets en api: `ADMIN_TOKEN` (copia local en `.secrets/admin_token`, gitignored) y `RATE_LIMIT_SALT`. Smoke tests OK (chat 503 `unavailable` por falta de clave del gateway). Pendiente: `AI_GATEWAY_API_KEY` en rag e ingestion (gasto en Vercel: requiere autorización), subir los 7 PDF por `/admin/`, `seed_admin.py --base-url https://unitropico-web.michaellan-eng.workers.dev/api`, revisar y publicar.
-- **Siguiente para el usuario**: comprar Workers Paid y desplegar con `docs/DEPLOYMENT.md` (orden ingestion → rag → api → web); precargar caché en R2, subir los 7 PDF por el panel, `seed_admin.py --apply`, reprocesar, revisar, publicar y ejecutar la evaluación.
+- Último commit: `be19709` en `main` (árbol limpio). La ronda OCR/Azure y las semillas ya están commiteadas; `.artifacts/` y `documents/` NO están en git: respaldarlos. **No commitear `evaluations/rag/reports/`** (salidas de humo). Limitación conocida: `workers/ingestion/services/tables.py` descarta `<caption>`.
+- **EN PRODUCCIÓN (2026-12-07/08)** en https://unitropico.michaellan.dev (Custom Domain de `unitropico-web`; `workers.dev` sigue activo hasta proteger `/admin`). Detalle, ids y versiones en `docs/DEPLOYED.md`. Versiones: api `4d5dde1d`, rag `a5061411`, ingestion `19c2768f`, web `b6aeb103` (redesplegada tras corregir los iconos empaquetados). D1 `unitropico` con migraciones 0001 y 0002; R2; Vectorize `unitropico-chunks-1536` con 436 vectores. Los 7 documentos reprocesados con embeddings con contexto de documento y **publicados**; vigencia `effective_from` registrada en Res. CBU 002/2025 (2025-10-27) y 001/2026 (2026-08-04).
+- **Novedades de esta ronda** (commits `97d622a`..`be19709`): registro de preguntas anonimizadas, valoraciones (`POST /feedback`), FAQ dinámica con auto-publicación y gestión admin, `GET /sources/{id}` (PDF de las fuentes), analítica admin, mejoras de recuperación/small talk/prompt, embeddings con contexto de documento, web con FAQ/feedback/fuentes/analítica. Detalle en los README de cada app.
+- **Calidad en producción** (auditorías manuales de chat, 45 consultas; no es evaluación con dataset validado): 72,5 % buenas antes del despliegue y 82,5 % después; small talk 0/2 -> 2/2; fuera de alcance 3/3; latencia p50 4,1 s, p90 7,6 s. Quedan fallos conocidos (consultas telegráficas como "requisitos renta joven", "descuento en matrícula", "becas?") ya anotados como candidatas de regresión `col-009..011` en el dataset. Hay una segunda ronda de mejoras del RAG en curso, **no desplegada**.
+- Costes: Workers Paid (5 USD/mes) activo; el excedente se cobra. Autonomía: sin preguntas rutinarias; consultar solo gasto por encima de Workers Paid.
+- **Siguiente para el usuario**: ver §6.
 
 ## 2. Estado por componente
 
 | Componente | Estado | Qué hace | NO verificado |
 |---|---|---|---|
-| `apps/web` | Implementado | Chat público (Vue 3 + Nuxt UI) con FAQ de ejemplo, texto plano, citas, reintentar; panel `/admin/` (revisión de texto, correcciones y sustituciones); Worker `unitropico-web` (Static Assets + proxy `/api/*`, CSP); mobile first y PWA por app | Dispositivos iOS/Android reales, CSP en navegador, despliegue; probado con Playwright contra API falsa |
-| `apps/api` | Implementado | `/health`, `/retrieval/query`, `/chat` (proxy al RAG por service binding), `/admin/*` (Bearer `ADMIN_TOKEN`, D1 + R2 + Workflow), rate limiting | Bindings reales (D1/R2/Workflow, rate limit), service binding real |
-| `apps/rag` | Implementado | `/answer` y `/retrieval/query`: híbrido D1 FTS5 + Vectorize (RRF k=60), generación con citas literales validadas y abstención; `langchain-core` 1.8.3 (opción B); `FOLLOWUP_STRATEGY` none/concat/rewrite y `MIN_RELEVANCE` opcional | Vectorize real, gateway real (chat y embeddings) |
-| `workers/ingestion` | Implementado | Workflow: mark_processing → ocr (Firecrawl; reutiliza R2) → chunk (correcciones y sustituciones) → embed → index → finalize `review_required`/`ready`; nunca publica | Firecrawl y gateway desde el Worker, pasos chunk/embed/index en workerd, límites de producción |
-| `infra/d1` | Implementado | Migraciones, FTS5, máquina de estados por trigger, correcciones/sustituciones, `v_chunk_registry` | Nada creado en remoto |
-| `infra/vectorize` | Diseñado | Índice `unitropico-chunks-1536`, cosine | Sin emulación local; no creado |
+| `apps/web` | Desplegado | Chat público (Vue 3 + Nuxt UI) con FAQ dinámica, valoraciones, texto plano, citas con enlace al PDF, reintentar; panel `/admin/` (revisión de texto, correcciones, sustituciones, FAQ y analítica); Worker `unitropico-web` (Static Assets + proxy `/api/*`, CSP); mobile first y PWA | Dispositivos iOS/Android reales |
+| `apps/api` | Desplegado | `/health`, `/chat` (proxy al RAG por service binding, registro anonimizado), `/faq`, `/feedback`, `/sources/{id}`, `/admin/*` (Bearer `ADMIN_TOKEN`; documentos, FAQ, analítica), rate limiting, cron de mantenimiento | Colisión de `namespace_id` 1001-1004 con otros proyectos de la cuenta |
+| `apps/rag` | Desplegado | `/answer` y `/retrieval/query`: híbrido D1 FTS5 + Vectorize (RRF k=60), generación con citas literales validadas, small talk y abstención | Calidad medida con dataset validado |
+| `workers/ingestion` | Desplegado | Workflow: mark_processing -> ocr (reutiliza R2) -> chunk -> embed (con contexto de documento) -> index -> finalize; nunca publica | Firecrawl desde el Worker (no se llamó: caché R2) |
+| `infra/d1` | Desplegado | Migraciones 0001-0002, FTS5, estados, correcciones/sustituciones, analítica y FAQ | |
+| `infra/vectorize` | Desplegado | Índice `unitropico-chunks-1536`, cosine, 436 vectores | |
 | `evaluations/ocr` | Activo | Pilotos, auditoría visual de 216 páginas, OCR selectivo Firecrawl, pilotos Azure y plan final de fuentes | Revisión humana de las páginas (ver §5) |
-| `evaluations/rag` | Implementado, **sin resultados** | Harness (Recall@k, MRR, nDCG, abstención, citas, latencia); 55 preguntas candidatas SIN validar (37 dev / 18 test) | Dataset y `document_map.json` |
-| CI | 7 workflows | `web`, `api`, `rag`, `ingestion`, `evaluations`, `evaluations-rag`, `integration`; sin despliegue ni secrets | Solo api/rag/web corrieron en GitHub (sobre `fa23faf`) |
+| `evaluations/rag` | Implementado, **sin resultados** | Harness (Recall@k, MRR, nDCG, abstención, citas, latencia); 66 preguntas candidatas SIN validar | Dataset validado; ejecución del harness |
+| CI | 7 workflows | `web`, `api`, `rag`, `ingestion`, `evaluations`, `evaluations-rag`, `integration`; sin despliegue ni secrets | Estado en GitHub no revisado (no hay push de los últimos commits verificado) |
 
-Ejecutado en workerd local (`pywrangler dev --local`): RAG `/health`, `/retrieval/query` con D1 local, Workflow registrado con fallo `config_missing` persistido, migración D1. Todo lo demás: fakes/sqlite en CPython. `deploy --dry-run` OK en los 4 Workers. Última verificación completa de suites: 2026-11-19/20 en cada proyecto (Ruff + pytest/node:test/unittest verdes; conteos en cada README).
+Despliegue manual (sin CI/CD). Verificación de producción: smoke tests del 2026-12-08 en `docs/DEPLOYED.md` (chat respondido con citas, feedback, fuentes, admin, FAQ). Suites locales: Ruff + pytest/node:test verdes (conteos en cada README).
 
 ## 3. Decisiones vigentes
 
 ### Stack y arquitectura
 - Monorepo de proyectos autónomos: sin pyproject/workspace/package.json raíz, sin contratos generados (tipos manuales por app). Sin despliegues automáticos desde CI.
-- Python 3.14 con uv (el `python3` del sistema es 3.12; usar el CPython 3.14 de uv), FastAPI, Pydantic 2.14.3, Ruff 0.17.4, pytest 9.2.0. `pywrangler` exige uv ≥ 0.13.4: `uvx --from uv==0.13.7` (0.13.9 en el README de ingesta), aislado, sin actualizar el global. API, RAG e ingesta son Cloudflare Python Workers (`uv.lock` host + `pylock.toml` WASM); flag `python_workers_314`; workers-py 1.17.9 / runtime SDK 1.9.6. La ingesta no usa FastAPI; FastAPI 0.162.2 en API/RAG.
+- Python 3.14 con uv (el `python3` del sistema es 3.12; usar el CPython 3.14 de uv), FastAPI, Pydantic 2.14.3, Ruff 0.17.4, pytest 9.2.0. `pywrangler` exige uv ≥ 0.13.4: `uvx --from uv==0.13.7` (0.13.9 en el README de ingesta), aislado, sin actualizar el global. API, RAG e ingesta son Cloudflare Python Workers (`uv.lock` host + `pylock.toml` WASM); flag `python_workers`; workers-py 1.17.9 / runtime SDK 1.9.6. La ingesta no usa FastAPI; FastAPI 0.162.2 en API/RAG.
 - Settings solo en la composición (`main.py`/`worker.py`); puertos con Protocol; docstrings en todo.
 - Web: Vue 3.5.45, Vite 8.3.6, plugin-vue 6.0.10, Nuxt UI 4.12.0 standalone, Tailwind 4.3.5, TS 6.0.3 (typescript-eslint exige <6.1; NO TS 7), vue-tsc 3.3.14, ESLint 10.14.0, pnpm. Sin Router, Pinia, cliente HTTP externo ni framework de tests adicional (node:test). Node 24.15.0 / pnpm 12.18.0.
 - LangChain opción B (`docs/research/langchain-evaluation.md`): `langchain-core` 1.8.3 con adaptadores propios; sin langgraph, langchain-openai, classic, community ni text-splitters.
 
 ### Decisiones del usuario
-- Generador `openai/gpt-6-luna` y embeddings `openai/text-embedding-3-small` (1536 dims) vía Vercel AI Gateway (generador verificado en catálogo; inferencia NO probada).
+- Generador `openai/gpt-6-luna` y embeddings `openai/text-embedding-3-small` (1536 dims) vía Vercel AI Gateway (inferencia y embeddings verificados en producción).
 - Respuestas en texto plano; chat con sidebar de FAQ; auth admin por token secreto en la API; web mobile first e instalable (PWA sin dependencias, SW propio que nunca cachea `/api`); ingesta con Python Worker + Cloudflare Workflow.
-- Plan Workers Paid: lo comprará el usuario. Publicación siempre manual.
+- Plan Workers Paid activo. Publicación siempre manual.
+- Privacidad (2026-12-07): se registran en D1 solo preguntas anonimizadas (sin IP ni respuesta; limpieza de datos personales; hash seudónimo diario de cliente y hash de sesión de pestaña), retención 180 días; no se guardan conversaciones ni respuestas. FAQ con auto-publicación (>=3 consultas de >=3 usuarios distintos y >=60 % respondidas; el admin puede ocultar, fijar, editar y fusionar). Responsable configurable, por defecto "Unitrópico – Bienestar Universitario"; correo y URL de política pendientes de la institución.
 
 ### Decisiones de datos
 - Vectorize: id = `chunks.id` (`{sha16(version_id‖chunker_version)}:{ordinal:04d}:{sha12(text)}`); upsert por el Workflow; publicar/despublicar solo cambia D1 (el RAG revalida siempre); `deleteByIds` al reprocesar. OCR y embeddings persistidos en R2.
@@ -61,7 +62,7 @@ Ejecutado en workerd local (`pywrangler dev --local`): RAG `/health`, `/retrieva
 - **Admin v1** (`/admin/*`, Bearer `ADMIN_TOKEN`; 503 `admin_disabled`, 401, 503 `storage_unavailable`): uploads (PDF ≤ 25 MB), documentos/versiones, PATCH, publish/unpublish/reprocess (409 `ingestion_in_progress`), chunks. Payload del Workflow `{version_id, document_id, source_r2_key, source_sha256}`. Detalle: `apps/api/README.md`.
 - **Correcciones literales**: por versión y página, `find_text` debe aparecer exactamente una vez; se aplican al reprocesar (paso `chunk`) sin repetir OCR; `corrections_dirty` bloquea revisar/publicar (409 `corrections_pending`) hasta reprocesar; tope 100 activas por versión; `Cf` → 422. Detalle: `apps/api/README.md`, `workers/ingestion/README.md`.
 - **Sustitución de página**: D1 `page_overrides` (una activa por versión/página, ≤ 20000 caracteres), aplicada en `chunk` antes de las correcciones; `GET /admin/versions/{id}/pages?page=N` y CRUD `page-overrides`; mismo bloqueo `corrections_dirty`. Detalle: `apps/api/README.md`, `workers/ingestion/README.md`.
-- **Rate limiting** (API): bindings `CHAT_LIMITER` 20/60 s, `RETRIEVAL_LIMITER` 30/60 s, `ADMIN_AUTH_LIMITER` 10/60 s (solo 401), clave HMAC de IP (`RATE_LIMIT_SALT`), 429 `rate_limited` con `Retry-After: 60`, fail-open salvo `RATE_LIMIT_REQUIRED=true`; cuerpos > 64 KiB rechazados pronto. Binding real NO verificado; confirmar `namespace_id` 1001/1002/1003 libres antes de desplegar. Detalle: `apps/api/README.md`.
+- **Rate limiting** (API): bindings `CHAT_LIMITER` 20/60 s, `RETRIEVAL_LIMITER` 30/60 s, `ADMIN_AUTH_LIMITER` 10/60 s (solo 401), `FEEDBACK_LIMITER` 30/60 s, clave HMAC de IP (`RATE_LIMIT_SALT`), 429 `rate_limited` con `Retry-After: 60`, fail-open salvo `RATE_LIMIT_REQUIRED=true`; cuerpos > 64 KiB rechazados pronto. Bindings desplegados; no se pudo comprobar que `namespace_id` 1001-1004 estén libres en la cuenta. Detalle: `apps/api/README.md`.
 - **Pendiente de comprobar**: en workerd real que el puente ASGI no lee el cuerpo cuando se responde antes (rechazo temprano de uploads).
 
 ## 5. OCR y corpus
@@ -74,11 +75,15 @@ Ejecutado en workerd local (`pywrangler dev --local`): RAG `/health`, `/retrieva
 
 ## 6. Pendientes y bloqueos
 
-**Usuario**: Workers Paid y despliegue; crear D1/R2/Vectorize y aplicar migración; ejecutar `seed_admin.py --apply` y las cargas con su clave; revisar OCR y publicar; validar el dataset de evaluación (y congelar split test) y las FAQs; decidir política de publicación del OCR; autorizar gasto de inferencia/embeddings reales; colección local de iconos (hoy Nuxt UI usa api.iconify.design); desbloquear GPG para commits.
+**Usuario**:
+1. Privacidad: correo de contacto y URL de política (institución) y revisión legal por el oficial de protección de datos.
+2. Cloudflare Access sobre `/admin/*` y después `workers_dev: false` en `apps/web`.
+3. Verificación humana de DT p54 (`page_overrides.json`); si es correcta, registrar la sustitución y reprocesar.
+4. Validar el dataset de evaluación y congelar el split test; ejecutar el harness para las métricas de la tesis.
+5. Tras la evaluación offline, considerar `GENERATION_REASONING_EFFORT=medium`.
+6. Revisión humana continua del OCR publicado; FAQs institucionales verificadas.
 
-**Agentes**: terminar caché final y semillas (§1); commitear la ronda OCR; revisión crítica final de la documentación y ejecución de suites antes de desplegar.
-
-**Siguientes pasos**: (1) cerrar caché final + semillas y commitear; (2) despliegue y recursos (`docs/DEPLOYMENT.md`); (3) precarga en R2, subida de PDFs, semillas, reprocesar; (4) revisión humana y publicación; (5) completar `evaluations/rag/datasets/document_map.json` y evaluar (léxico vs semántico vs híbrido; estructural vs fijo); (6) validación humana del dataset, FAQs verificadas y pruebas reales de gateway/Vectorize.
+**Agentes**: desplegar la segunda ronda de mejoras del RAG (cuando esté lista y probada); completar y ejecutar la evaluación; revisar la FAQ auto-publicada.
 
 ## 7. Referencias
 

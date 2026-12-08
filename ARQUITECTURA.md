@@ -177,7 +177,7 @@ Otras métricas: MRR/nDCG, calidad del grounding, costo por consulta y tasas de 
 ## 6. Gestión de sesión y seguridad
 
 - Chat público y anónimo. La web conserva el historial durante la sesión (por ejemplo, `sessionStorage`) y envía solo la porción necesaria; el backend limita su tamaño y no acepta roles privilegiados remitidos por clientes.
-- No persistir conversaciones completas en D1 inicialmente. Los logs operativos deben minimizar contenido sensible.
+- No persistir conversaciones completas ni respuestas. Decisión del usuario (2026-12-07): se registran en D1 solo las **preguntas anonimizadas** (sin IP ni respuesta; limpieza de datos personales; hash seudónimo diario del cliente y hash de sesión de pestaña), con retención de 180 días, para analítica de uso y FAQ dinámica. Una FAQ se publica sola con ≥3 consultas de ≥3 usuarios distintos y ≥60 % respondidas; el administrador puede ocultar, fijar, editar y fusionar. El responsable del tratamiento es configurable (por defecto genérico: "Unitrópico – Bienestar Universitario"); el correo de contacto y la URL de la política están pendientes de la institución, así como la revisión legal del oficial de protección de datos. Los logs operativos deben minimizar contenido sensible.
 - Un administrador autenticado; proteger rutas y archivos del panel. Evaluar Cloudflare Access.
 - Limitar abuso y costos: rate limiting, límites de tokens y tamaño del contexto, presupuesto/alertas y protección del formulario público.
 - Secretos fuera del repositorio; configuraciones por componente y plantillas sin credenciales.
