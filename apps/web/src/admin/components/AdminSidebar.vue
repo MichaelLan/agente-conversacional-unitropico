@@ -4,13 +4,16 @@ import UDashboardSidebarCollapse from '@nuxt/ui/components/DashboardSidebarColla
 import UButton from '@nuxt/ui/components/Button.vue'
 import UIcon from '@nuxt/ui/components/Icon.vue'
 import { STATUS_FILTERS, type StatusFilter } from '../lib/versions'
+import { ADMIN_VIEWS, type AdminView } from '../lib/views'
 
 defineProps<{
+  view: AdminView
   filter: StatusFilter
   counts: Readonly<Record<StatusFilter, number>>
 }>()
 
 const emit = defineEmits<{
+  'update:view': [view: AdminView]
   'update:filter': [filter: StatusFilter]
   upload: []
   signOut: []
@@ -20,7 +23,7 @@ const open = defineModel<boolean>('open', { default: false })
 const collapsed = defineModel<boolean>('collapsed', { default: false })
 
 /** Mismo patrón que la barra del chat: lista de texto simple, objetivo táctil ≥ 44 px en móvil. */
-const ITEM = 'flex min-h-11 w-full items-center gap-2.5 rounded-md px-2 text-start text-sm text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-2 focus-visible:outline-primary aria-[current=page]:bg-primary/10 aria-[current=page]:font-medium aria-[current=page]:text-primary lg:min-h-9'
+const ITEM = 'flex min-h-11 w-full items-center gap-2.5 rounded-md px-2 text-start text-sm text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-2 focus-visible:outline-primary aria-[current=page]:bg-primary/10 aria-[current=page]:font-medium aria-[current=page]:text-primary aria-[current=true]:bg-primary/10 aria-[current=true]:font-medium aria-[current=true]:text-primary lg:min-h-9'
 
 function upload(): void {
   emit('upload')
@@ -29,6 +32,11 @@ function upload(): void {
 
 function choose(id: StatusFilter): void {
   emit('update:filter', id)
+  open.value = false
+}
+
+function go(id: AdminView): void {
+  emit('update:view', id)
   open.value = false
 }
 </script>
@@ -87,6 +95,38 @@ function choose(id: StatusFilter): void {
       />
 
       <nav
+        aria-label="Secciones"
+        :class="isCollapsed ? 'flex flex-col items-center gap-1' : ''"
+      >
+        <ul :class="isCollapsed ? 'flex flex-col items-center gap-1' : '-mx-2'">
+          <li
+            v-for="item in ADMIN_VIEWS"
+            :key="item.id"
+          >
+            <button
+              type="button"
+              :class="isCollapsed ? `${ITEM} size-9 min-h-9 justify-center px-0` : ITEM"
+              :aria-current="item.id === view ? 'page' : undefined"
+              :aria-label="isCollapsed ? item.label : undefined"
+              :title="isCollapsed ? item.label : undefined"
+              @click="go(item.id)"
+            >
+              <UIcon
+                :name="item.icon"
+                class="size-4 shrink-0"
+                aria-hidden="true"
+              />
+              <span
+                v-if="!isCollapsed"
+                class="min-w-0 flex-1 truncate"
+              >{{ item.label }}</span>
+            </button>
+          </li>
+        </ul>
+      </nav>
+
+      <nav
+        v-if="view === 'documents'"
         aria-label="Filtrar por estado"
         :class="isCollapsed ? 'flex flex-col items-center gap-1' : ''"
       >
@@ -104,7 +144,7 @@ function choose(id: StatusFilter): void {
             <button
               type="button"
               :class="isCollapsed ? `${ITEM} size-9 min-h-9 justify-center px-0` : ITEM"
-              :aria-current="item.id === filter ? 'page' : undefined"
+              :aria-current="item.id === filter ? 'true' : undefined"
               :aria-label="isCollapsed ? `${item.label} (${counts[item.id]})` : undefined"
               :title="isCollapsed ? item.label : undefined"
               @click="choose(item.id)"

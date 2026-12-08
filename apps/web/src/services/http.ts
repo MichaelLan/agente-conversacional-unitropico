@@ -52,10 +52,15 @@ export interface RequestOptions {
 
 export interface JsonResponse {
   status: number
+  /** Cuerpo JSON; `null` en 204/205/304 (sin cuerpo). */
   body: unknown
   /** Valor crudo de `Retry-After` (solo se lee en 429), o null. */
   retryAfter: string | null
+  /** Lector de cabeceras de la respuesta (p. ej. `X-Interaction-Id`); null si el fetcher no las da. */
+  headers?: { get(name: string): string | null } | null
 }
+
+const NO_BODY_STATUSES = new Set([204, 205, 304])
 
 export const DEFAULT_TIMEOUT_MS = 60_000
 
@@ -85,11 +90,16 @@ export async function requestJson(
   } catch {
     throw classify(signal, timeout, 'network')
   }
+  const responseHeaders = response.headers ?? null
+  if (NO_BODY_STATUSES.has(response.status)) {
+    return { status: response.status, body: null, retryAfter: null, headers: responseHeaders }
+  }
   try {
     return {
       status: response.status,
       body: (await response.json()) as unknown,
-      retryAfter: response.headers?.get('Retry-After') ?? null,
+      retryAfter: responseHeaders?.get('Retry-After') ?? null,
+      headers: responseHeaders,
     }
   } catch {
     throw classify(signal, timeout, 'invalid_response')

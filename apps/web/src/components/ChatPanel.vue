@@ -7,9 +7,11 @@ import UChatMessage from '@nuxt/ui/components/ChatMessage.vue'
 import UChatPrompt from '@nuxt/ui/components/ChatPrompt.vue'
 import UChatPromptSubmit from '@nuxt/ui/components/ChatPromptSubmit.vue'
 import UChatShimmer from '@nuxt/ui/components/ChatShimmer.vue'
+import UButton from '@nuxt/ui/components/Button.vue'
 import AssistantMessage from './AssistantMessage.vue'
 import ChatEmptyState from './ChatEmptyState.vue'
-import type { ChatMessage, ChatStatus } from '../types/chat'
+import PrivacyNotice from './PrivacyNotice.vue'
+import type { ChatMessage, ChatSource, ChatStatus, FeedbackRating, FeedbackReason } from '../types/chat'
 import {
   QUESTION_COUNTER_FROM,
   QUESTION_MAX_CHARS,
@@ -17,7 +19,7 @@ import {
   normalizeQuestion,
 } from '../lib/chat-state'
 import { cooldownLabel } from '../lib/cooldown'
-import { FAQ_SUGGESTIONS } from '../data/faq'
+import { PRIVACY_LINE, PRIVACY_LINE_LOG_OFF, type PrivacyInfo } from '../data/privacy'
 
 const props = defineProps<{
   messages: readonly ChatMessage[]
@@ -28,13 +30,22 @@ const props = defineProps<{
   cooldown: number
   /** Solo cambia al iniciar y al terminar la espera. */
   cooldownAnnouncement: string
+  /** Preguntas sugeridas (estado vacío y respuesta a saludos). */
+  suggestions: readonly string[]
+  /** «No guardar mis preguntas» activo. */
+  logOff: boolean
+  privacy: PrivacyInfo
 }>()
 
 const emit = defineEmits<{
-  send: [question: string]
+  send: [question: string, source: ChatSource]
   retry: []
   abort: []
+  feedback: [messageId: string, rating: FeedbackRating, reason: FeedbackReason | null]
+  'update:logOff': [value: boolean]
 }>()
+
+const privacyOpen = ref(false)
 
 const input = ref('')
 const prompt = useTemplateRef('prompt')
@@ -80,7 +91,7 @@ function focusPrompt(): void {
 
 function submit(): void {
   if (!canSubmit.value) return
-  emit('send', input.value)
+  emit('send', input.value, 'typed')
   input.value = ''
 }
 
@@ -136,8 +147,8 @@ defineExpose({ focusPrompt })
 
         <ChatEmptyState
           v-if="messages.length === 0"
-          :suggestions="FAQ_SUGGESTIONS"
-          @select="emit('send', $event)"
+          :suggestions="suggestions"
+          @select="emit('send', $event, 'suggestion')"
         />
 
         <UChatMessages
@@ -163,7 +174,10 @@ defineExpose({ focusPrompt })
                   :message="message"
                   :retryable="message.id === retryableId"
                   :retry-disabled="waiting"
+                  :examples="suggestions"
                   @retry="retry"
+                  @feedback="(rating, reason) => emit('feedback', message.id, rating, reason)"
+                  @ask="emit('send', $event, 'suggestion')"
                 />
                 <template v-else>
                   {{ message.text }}
@@ -216,9 +230,24 @@ defineExpose({ focusPrompt })
             {{ cooldownLabel(cooldown) }}
           </p>
           <p class="mt-2 text-center text-xs text-pretty text-muted">
-            Respuestas generadas a partir de documentos institucionales.
-            Verifica la información con Bienestar Universitario.
+            {{ logOff ? PRIVACY_LINE_LOG_OFF : PRIVACY_LINE }}
+            <UButton
+              label="Privacidad"
+              color="neutral"
+              variant="link"
+              size="xs"
+              aria-haspopup="dialog"
+              class="min-h-11 p-0 align-baseline text-xs underline underline-offset-2 lg:min-h-0"
+              @click="privacyOpen = true"
+            />
+            <span class="block">Respuestas basadas en documentos institucionales: verifícalas con Bienestar Universitario.</span>
           </p>
+          <PrivacyNotice
+            v-model:open="privacyOpen"
+            :privacy="privacy"
+            :log-off="logOff"
+            @update:log-off="emit('update:logOff', $event)"
+          />
         </div>
       </main>
     </template>

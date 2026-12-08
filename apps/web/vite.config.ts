@@ -66,6 +66,8 @@ export default defineConfig({
       colorMode: false,
       router: false,
       autoImport: false,
+      // Iconos lucide empaquetados en el build (sin pedirlos a api.iconify.design).
+      icon: { clientBundle: { scan: true } },
       components: false,
       ui: {
         // Verde institucional sobrio + neutros slate. Ajustes finos en main.css.

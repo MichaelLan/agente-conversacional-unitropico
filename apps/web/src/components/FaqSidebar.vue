@@ -3,15 +3,24 @@ import UDashboardSidebar from '@nuxt/ui/components/DashboardSidebar.vue'
 import UDashboardSidebarCollapse from '@nuxt/ui/components/DashboardSidebarCollapse.vue'
 import UButton from '@nuxt/ui/components/Button.vue'
 import UIcon from '@nuxt/ui/components/Icon.vue'
-import { FAQ_CATEGORIES, FAQ_IS_PLACEHOLDER } from '../data/faq'
+import USkeleton from '@nuxt/ui/components/Skeleton.vue'
+import { cooldownLabel } from '../lib/cooldown'
+import { categoryIcon, type FaqCategory } from '../data/faq'
+import type { ChatSource } from '../types/chat'
 
 defineProps<{
   /** Pregunta frecuente seleccionada en la conversación actual. */
   active: string | null
+  categories: readonly FaqCategory[]
+  loading: boolean
+  /** Segundos de espera tras un 429 (0 = sin espera). */
+  cooldown: number
+  /** Origen de la lista («Basadas en las consultas más frecuentes»…); null = sin nota. */
+  note: string | null
 }>()
 
 const emit = defineEmits<{
-  select: [question: string]
+  select: [question: string, source: ChatSource]
   reset: []
 }>()
 
@@ -74,49 +83,91 @@ const collapsed = defineModel<boolean>('collapsed', { default: false })
 
       <nav
         v-if="!isCollapsed"
-        aria-label="Preguntas frecuentes"
+        aria-labelledby="faq-titulo"
+        :aria-busy="loading ? 'true' : undefined"
         class="flex flex-col gap-5"
       >
-        <section
-          v-for="category in FAQ_CATEGORIES"
-          :key="category.id"
-          :aria-labelledby="`faq-${category.id}`"
+        <h2
+          id="faq-titulo"
+          class="-mb-3 text-xs font-medium tracking-wide text-muted uppercase"
         >
-          <h2
-            :id="`faq-${category.id}`"
-            class="mb-1 text-xs font-semibold text-highlighted"
-          >
-            {{ category.label }}
-          </h2>
-          <ul>
-            <li
-              v-for="question in category.questions"
-              :key="question"
-            >
-              <button
-                type="button"
-                :title="question"
-                :aria-current="question === active ? 'true' : undefined"
-                class="-mx-2 block min-h-11 w-[calc(100%+1rem)] truncate rounded-md px-2 py-3 text-start lg:min-h-0 lg:py-1.5 text-sm text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-2 focus-visible:outline-primary aria-[current=true]:bg-primary/10 aria-[current=true]:text-primary"
-                @click="emit('select', question)"
-              >
-                {{ question }}
-              </button>
-            </li>
-          </ul>
-        </section>
+          Preguntas frecuentes
+        </h2>
 
         <p
-          v-if="FAQ_IS_PLACEHOLDER"
-          class="flex items-center gap-1.5 text-xs text-muted"
+          v-if="cooldown > 0"
+          class="rounded-md bg-elevated px-2 py-1.5 text-xs text-muted"
         >
-          <UIcon
-            name="i-lucide-info"
-            class="size-3.5 shrink-0"
-            aria-hidden="true"
-          />
-          Preguntas de ejemplo en revisión
+          {{ cooldownLabel(cooldown) }}
         </p>
+
+        <div
+          v-if="loading"
+          class="flex flex-col gap-3"
+          aria-hidden="true"
+        >
+          <USkeleton
+            v-for="index in 6"
+            :key="index"
+            class="h-4"
+            :class="index % 3 === 1 ? 'w-1/2' : 'w-full'"
+          />
+        </div>
+
+        <p
+          v-else-if="categories.length === 0"
+          class="text-sm text-muted"
+        >
+          Aún no hay preguntas frecuentes. Escribe tu pregunta en el cuadro de texto.
+        </p>
+
+        <template v-else>
+          <section
+            v-for="category in categories"
+            :key="category.id"
+            :aria-labelledby="`faq-${category.id}`"
+          >
+            <h3
+              :id="`faq-${category.id}`"
+              class="mb-1 flex items-center gap-1.5 text-xs font-semibold text-highlighted"
+            >
+              <UIcon
+                :name="categoryIcon(category.id)"
+                class="size-3.5 shrink-0 text-muted"
+                aria-hidden="true"
+              />
+              {{ category.label }}
+            </h3>
+            <ul>
+              <li
+                v-for="question in category.questions"
+                :key="question.id"
+              >
+                <button
+                  type="button"
+                  :title="question.text"
+                  :aria-current="question.text === active ? 'true' : undefined"
+                  class="-mx-2 block min-h-11 w-[calc(100%+1rem)] truncate rounded-md px-2 py-3 text-start lg:min-h-0 lg:py-1.5 text-sm text-muted hover:bg-elevated hover:text-highlighted focus-visible:outline-2 focus-visible:outline-primary aria-[current=true]:bg-primary/10 aria-[current=true]:text-primary"
+                  @click="emit('select', question.text, 'faq')"
+                >
+                  {{ question.text }}
+                </button>
+              </li>
+            </ul>
+          </section>
+
+          <p
+            v-if="note"
+            class="flex items-center gap-1.5 text-xs text-muted"
+          >
+            <UIcon
+              name="i-lucide-info"
+              class="size-3.5 shrink-0"
+              aria-hidden="true"
+            />
+            {{ note }}
+          </p>
+        </template>
       </nav>
     </template>
   </UDashboardSidebar>

@@ -3,6 +3,7 @@ import {
   type AbstainReason,
   type ChatRequest,
   type ChatResult,
+  type ChatSource,
   type Citation,
 } from '../types/chat'
 import {
@@ -12,7 +13,7 @@ import {
   normalizeQuestion,
 } from '../lib/chat-state'
 import { parseRetryAfter } from '../lib/cooldown'
-import { HTTP_MESSAGES, HttpError, postJson, type RequestOptions } from './http'
+import { HTTP_MESSAGES, HttpError, requestJson, type RequestOptions } from './http'
 
 export const CHAT_ENDPOINT = '/api/chat'
 
@@ -121,16 +122,54 @@ function isValidRequest(request: ChatRequest): boolean {
       && nonblank(item.content) && countChars(item.content) <= HISTORY_CONTENT_MAX_CHARS)
 }
 
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const INTERACTION_ID = /^[0-9a-f]{32}$/
+
+/** `X-Interaction-Id` válido (32 hex en minúscula) o null. */
+export function parseInteractionId(value: string | null | undefined): string | null {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return INTERACTION_ID.test(text) ? text : null
+}
+
+export interface ChatSendOptions extends RequestOptions {
+  /** UUID v4 de la pestaña (`X-Chat-Session`); otro valor no se envía. */
+  session?: string | null | undefined
+  /** Origen de la pregunta (`X-Chat-Source`); por defecto no se envía (la API asume `typed`). */
+  source?: ChatSource | undefined
+  /** Exclusión del registro de preguntas (`X-Chat-Log: off`). */
+  logOff?: boolean | undefined
+}
+
+export interface ChatReply {
+  result: ChatResult
+  interactionId: string | null
+}
+
+/** Cabeceras de metadatos del contrato v1.1 (el cuerpo v1 no cambia). */
+export function chatHeaders({ session, source, logOff }: ChatSendOptions): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (typeof session === 'string' && UUID_V4.test(session)) headers['X-Chat-Session'] = session
+  if (source) headers['X-Chat-Source'] = source
+  if (logOff) headers['X-Chat-Log'] = 'off'
+  return headers
+}
+
 /**
- * POST /api/chat. Resuelve con `answered`, `abstained` o `unavailable`;
- * lanza `HttpError` (mensaje saneado; `rate_limited` en 429, reintentable) o
- * `RequestAbortedError`.
+ * POST /api/chat. Resuelve con `answered`, `abstained` o `unavailable` y el
+ * `X-Interaction-Id` validado; lanza `HttpError` (mensaje saneado;
+ * `rate_limited` en 429, reintentable) o `RequestAbortedError`.
  */
-export async function sendChat(request: ChatRequest, options: RequestOptions = {}): Promise<ChatResult> {
+export async function sendChat(request: ChatRequest, options: ChatSendOptions = {}): Promise<ChatReply> {
   if (!isValidRequest(request)) throw new HttpError('invalid_request')
-  const { status, body, retryAfter } = await postJson(CHAT_ENDPOINT, request, options)
+  const { signal, fetcher, timeoutMs } = options
+  const { status, body, retryAfter, headers } = await requestJson(CHAT_ENDPOINT, {
+    signal, fetcher, timeoutMs,
+    method: 'POST',
+    headers: chatHeaders(options),
+    body: JSON.stringify(request),
+  })
   if (status === 429) throw new HttpError('rate_limited', rateLimitMessage(body), parseRetryAfter(retryAfter))
   const result = parseChatResponse(status, body)
   if (result === null) throw new HttpError('invalid_response')
-  return result
+  return { result, interactionId: parseInteractionId(headers?.get('X-Interaction-Id')) }
 }

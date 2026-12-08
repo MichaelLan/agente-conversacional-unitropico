@@ -1,29 +1,36 @@
 <script setup lang="ts">
-import { ref, useTemplateRef } from 'vue'
+import { computed, ref, useTemplateRef } from 'vue'
 import UApp from '@nuxt/ui/components/App.vue'
 import UDashboardGroup from '@nuxt/ui/components/DashboardGroup.vue'
 import { es } from '@nuxt/ui/locale'
 import FaqSidebar from './components/FaqSidebar.vue'
 import ChatPanel from './components/ChatPanel.vue'
 import { useChat } from './composables/useChat'
-import { FAQ_CATEGORIES } from './data/faq'
+import { useFaq } from './composables/useFaq'
+import type { ChatSource } from './types/chat'
 
 const {
-  messages, status, retryableId, announcement, cooldown, cooldownAnnouncement, send, retry, abort, reset,
+  messages, status, retryableId, announcement, cooldown, cooldownAnnouncement, logOff,
+  send, canSend, retry, abort, reset, rate, setLogOff,
 } = useChat()
+const faq = useFaq()
+const suggestions = computed(() => faq.suggestions.value.map(question => question.text))
 
 const sidebarOpen = ref(false)
 const activeFaq = ref<string | null>(null)
 const panel = useTemplateRef('panel')
 
-const isFaq = (question: string): boolean =>
-  FAQ_CATEGORIES.some(category => category.questions.includes(question))
-
-/** Única vía de envío: prompt, sugerencias del estado vacío y preguntas frecuentes. */
-function ask(question: string): void {
+/** Única vía de envío: prompt (`typed`), sugerencias (`suggestion`) y preguntas frecuentes (`faq`). */
+function ask(question: string, source: ChatSource = 'typed'): void {
+  // Durante la espera tras un 429 (o una consulta en curso) `send` no envía: no
+  // cerramos la barra ni marcamos la pregunta como activa; la espera se ve en la barra y en el prompt.
+  if (!canSend(question)) {
+    panel.value?.focusPrompt()
+    return
+  }
   sidebarOpen.value = false
-  activeFaq.value = isFaq(question) ? question : null
-  void send(question)
+  activeFaq.value = faq.isFaq(question) ? question.trim() : null
+  void send(question, source)
   panel.value?.focusPrompt()
 }
 
@@ -49,6 +56,10 @@ function startOver(): void {
       <FaqSidebar
         v-model:open="sidebarOpen"
         :active="activeFaq"
+        :categories="faq.categories.value"
+        :loading="faq.loading.value"
+        :cooldown="cooldown"
+        :note="faq.note.value"
         @select="ask"
         @reset="startOver"
       />
@@ -60,9 +71,14 @@ function startOver(): void {
         :cooldown="cooldown"
         :cooldown-announcement="cooldownAnnouncement"
         :announcement="announcement"
+        :suggestions="suggestions"
+        :log-off="logOff"
+        :privacy="faq.privacy.value"
         @send="ask"
         @retry="retry"
         @abort="abort"
+        @feedback="(id, rating, reason) => rate(id, rating, reason)"
+        @update:log-off="setLogOff"
       />
     </UDashboardGroup>
   </UApp>

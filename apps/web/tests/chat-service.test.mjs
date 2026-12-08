@@ -4,7 +4,7 @@ import { loadSrc } from './support/load.mjs'
 
 const { AbortController, AbortSignal } = globalThis
 
-const [{ parseChatResponse, sendChat, CHAT_ENDPOINT }, { HttpError, isAbortError, postJson }] =
+const [{ parseChatResponse, parseInteractionId, chatHeaders, sendChat, CHAT_ENDPOINT }, { HttpError, isAbortError, postJson, requestJson }] =
   await loadSrc('services/chat', 'services/http')
 
 const citation = {
@@ -29,7 +29,8 @@ test('accepts valid answered, abstained and unavailable bodies', () => {
   assert.deepEqual(parseChatResponse(200, { ...answered, referral: 'Más info.' }).referral, 'Más info.')
   assert.deepEqual(parseChatResponse(200, { ...answered, citations: [{ ...citation, version_label: null, section: null, page_end: 13 }] }).status, 'answered')
   assert.deepEqual(parseChatResponse(200, abstained), abstained)
-  for (const reason of ['no_evidence', 'model_abstained', 'invalid_output', 'invalid_citation', 'stale_source']) {
+  for (const reason of ['no_evidence', 'model_abstained', 'invalid_output', 'invalid_citation', 'stale_source',
+    'out_of_scope', 'small_talk']) {
     assert.equal(parseChatResponse(200, { ...abstained, reason }).reason, reason)
   }
   assert.deepEqual(parseChatResponse(503, unavailable), unavailable)
@@ -84,11 +85,56 @@ test('sendChat POSTs the v1 request to /api/chat and returns the validated resul
       assert.equal(init.headers['Content-Type'], 'application/json')
       assert.deepEqual(JSON.parse(init.body), { question: 'becas', history })
       assert.ok(init.signal instanceof AbortSignal)
+      assert.equal(init.headers['X-Chat-Session'], undefined)
+      assert.equal(init.headers['X-Chat-Source'], undefined)
+      assert.equal(init.headers['X-Chat-Log'], undefined)
       return { status: 200, json: async () => answered }
     },
   })
+  assert.deepEqual(result, { result: answered, interactionId: null })
+  assert.deepEqual(await sendChat(request, { fetcher: reply(503, unavailable) }), { result: unavailable, interactionId: null })
+})
+
+const SESSION = '3f2b8c1e-9a4d-4b6f-8e2a-1c3d5e7f9a0b'
+const INTERACTION = '0123456789abcdef0123456789abcdef'
+
+test('sendChat sends session, source and log-off headers and reads X-Interaction-Id', async () => {
+  let seen
+  const headers = new Map([['x-interaction-id', INTERACTION]])
+  const reply200 = async (_url, init) => {
+    seen = init.headers
+    return { status: 200, json: async () => answered, headers: { get: name => headers.get(name.toLowerCase()) ?? null } }
+  }
+  const { result, interactionId } = await sendChat(request, { fetcher: reply200, session: SESSION, source: 'faq', logOff: true })
   assert.deepEqual(result, answered)
-  assert.deepEqual(await sendChat(request, { fetcher: reply(503, unavailable) }), unavailable)
+  assert.equal(interactionId, INTERACTION)
+  assert.equal(seen['X-Chat-Session'], SESSION)
+  assert.equal(seen['X-Chat-Source'], 'faq')
+  assert.equal(seen['X-Chat-Log'], 'off')
+  // 503 también trae id de interacción.
+  const unavailableReply = async () => ({ status: 503, json: async () => unavailable, headers: { get: () => INTERACTION } })
+  assert.equal((await sendChat(request, { fetcher: unavailableReply })).interactionId, INTERACTION)
+})
+
+test('chatHeaders drops invalid session ids; parseInteractionId validates 32 hex', () => {
+  assert.equal(chatHeaders({ session: 'not-a-uuid' })['X-Chat-Session'], undefined)
+  assert.equal(chatHeaders({ session: SESSION.toUpperCase() })['X-Chat-Session'], undefined)
+  assert.equal(chatHeaders({ logOff: false })['X-Chat-Log'], undefined)
+  assert.equal(chatHeaders({ source: 'retry' })['X-Chat-Source'], 'retry')
+  assert.equal(parseInteractionId(INTERACTION), INTERACTION)
+  assert.equal(parseInteractionId(` ${INTERACTION} `), INTERACTION)
+  for (const bad of [null, undefined, '', 'xyz', INTERACTION.toUpperCase(), `${INTERACTION}0`, INTERACTION.slice(1)]) {
+    assert.equal(parseInteractionId(bad), null)
+  }
+})
+
+test('requestJson returns a null body on 204 and exposes response headers', async () => {
+  const response = await requestJson('/x', {
+    fetcher: async () => ({ status: 204, json: async () => assert.fail('no body'), headers: { get: () => 'v' } }),
+  })
+  assert.equal(response.status, 204)
+  assert.equal(response.body, null)
+  assert.equal(response.headers.get('anything'), 'v')
 })
 
 test('sendChat rejects invalid requests without fetching', async () => {
@@ -102,7 +148,7 @@ test('sendChat rejects invalid requests without fetching', async () => {
   }
   // 500 code points (emoji = 2 unidades UTF-16) sí es válido.
   assert.equal((await sendChat({ question: '😀'.repeat(500), history: [] },
-    { fetcher: reply(200, abstained) })).status, 'abstained')
+    { fetcher: reply(200, abstained) })).result.status, 'abstained')
 })
 
 test('invalid contract, network and JSON failures are sanitized in Spanish', async () => {

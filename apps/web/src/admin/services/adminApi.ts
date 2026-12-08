@@ -178,7 +178,7 @@ export class AdminApiError extends Error {
   }
 }
 
-const FIXED_MESSAGES = {
+export const FIXED_MESSAGES = {
   network: 'No se pudo conectar con la API. Revisa tu conexión e inténtalo de nuevo.',
   timeout: 'La API tardó demasiado en responder. Inténtalo de nuevo.',
   invalid_response: 'La API respondió algo inesperado. Inténtalo de nuevo.',
@@ -187,7 +187,7 @@ const FIXED_MESSAGES = {
   disabled: 'El panel no está habilitado en este entorno.',
 } as const
 
-function errorFrom(status: number, body: unknown): AdminApiError {
+export function errorFrom(status: number, body: unknown): AdminApiError {
   const envelope = isRecord(body) && isRecord(body.error) ? body.error : null
   const code = envelope && isStr(envelope.code) ? envelope.code : null
   const message = envelope && isStr(envelope.message) && envelope.message.trim() ? envelope.message : null

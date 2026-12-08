@@ -28,6 +28,8 @@ test('no web storage, cookies, console or URL-embedded token anywhere in src', a
   for (const name of adminSfcs) files.push(join(srcRoot, 'admin', name))
   for (const file of files) {
     const source = await read(file)
+    // Único módulo del chat público autorizado a usar web storage (ARQUITECTURA §6, ui.test.mjs).
+    if (file.endsWith(join('lib', 'chat-storage.ts'))) continue
     assert.doesNotMatch(source, /localStorage|sessionStorage|document\.cookie|indexedDB|console\./, file)
   }
   const api = await read(join(srcRoot, 'admin/services/adminApi.ts'))

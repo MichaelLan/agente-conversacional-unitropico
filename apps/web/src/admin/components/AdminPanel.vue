@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import UAlert from '@nuxt/ui/components/Alert.vue'
 import UButton from '@nuxt/ui/components/Button.vue'
 import USkeleton from '@nuxt/ui/components/Skeleton.vue'
@@ -13,6 +13,10 @@ import DocumentsTable from './DocumentsTable.vue'
 import UploadModal from './UploadModal.vue'
 import ConfirmActionModal from './ConfirmActionModal.vue'
 import VersionDetailSlideover from './VersionDetailSlideover.vue'
+import AnalyticsPanel from './AnalyticsPanel.vue'
+import FaqCurationPanel from './FaqCurationPanel.vue'
+import FeedbackPanel from './FeedbackPanel.vue'
+import { hashForView, viewFromHash, type AdminView } from '../lib/views'
 import { useAdminDocuments } from '../composables/useAdminDocuments'
 import { STATUS_FILTERS, countByFilter, matchesFilter, type StatusFilter } from '../lib/versions'
 import type { AdminSession } from '../composables/useAdminSession'
@@ -53,6 +57,7 @@ async function submitUpload(meta: UploadInput, file: File): Promise<void> {
 }
 
 function openUpload(): void {
+  setView('documents')
   uploadError.value = null
   uploadOpen.value = true
 }
@@ -108,6 +113,28 @@ const filterLabel = computed(() => (filter.value === 'all'
   ? 'Documentos'
   : STATUS_FILTERS.find(item => item.id === filter.value)?.label ?? 'Documentos'))
 
+/** Sección activa, reflejada en el hash (sin router; el token nunca va en la URL). */
+const view = ref<AdminView>(typeof location === 'undefined' ? 'documents' : viewFromHash(location.hash))
+const faqDraft = ref<string | null>(null)
+
+function setView(next: AdminView): void {
+  view.value = next
+  if (typeof history !== 'undefined' && location.hash !== hashForView(next)) {
+    history.replaceState(null, '', hashForView(next))
+  }
+}
+
+function onHashChange(): void {
+  view.value = viewFromHash(location.hash)
+}
+if (typeof window !== 'undefined') window.addEventListener('hashchange', onHashChange)
+onBeforeUnmount(() => window.removeEventListener('hashchange', onHashChange))
+
+function createFaq(text: string): void {
+  faqDraft.value = text
+  setView('faq')
+}
+
 const detailBusy = computed(() => docs.detail.value !== null && docs.busy.value[docs.detail.value.version.id] !== undefined)
 </script>
 
@@ -120,12 +147,30 @@ const detailBusy = computed(() => docs.detail.value !== null && docs.busy.value[
     <AdminSidebar
       v-model:open="sidebarOpen"
       v-model:filter="filter"
+      :view="view"
       :counts="counts"
+      @update:view="setView"
       @upload="openUpload"
       @sign-out="session.signOut()"
     />
 
+    <AnalyticsPanel
+      v-if="view === 'analytics'"
+      :session="session"
+      @create-faq="createFaq"
+    />
+    <FaqCurationPanel
+      v-else-if="view === 'faq'"
+      :session="session"
+      :draft="faqDraft"
+      @draft-used="faqDraft = null"
+    />
+    <FeedbackPanel
+      v-else-if="view === 'feedback'"
+      :session="session"
+    />
     <UDashboardPanel
+      v-else
       id="documentos"
       :ui="{
         root: 'bg-default lg:my-2 lg:me-2 lg:min-h-0 lg:rounded-xl lg:ring lg:ring-default',

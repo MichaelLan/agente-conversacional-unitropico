@@ -2,23 +2,30 @@
 
 Chat del **Asistente de Fomento Socioeconómico** de Bienestar Universitario.
 Vue 3.5 + Vite 8 + TypeScript 6 + Nuxt UI 4.12 en modo standalone (sin Nuxt).
-Envía preguntas a `POST /api/chat` (contrato v1, `docs/IMPLEMENTATION_STATUS.md`
-sección 4) y muestra respuestas en texto plano con citas, abstenciones con la
-derivación del backend y errores con «Reintentar». No incluyas datos personales.
+Envía preguntas a `POST /api/chat` (contrato v1.1, `docs/IMPLEMENTATION_STATUS.md`
+sección 4, con cabeceras de metadatos) y muestra respuestas en texto plano con
+citas agrupadas y enlace al PDF, abstenciones con texto según el motivo y la
+derivación del backend, valoración útil/no útil y errores con «Reintentar». No incluyas
+datos personales.
 
 ## Estado
 
-- Hecho: chat en memoria, barra lateral de preguntas frecuentes, estado vacío
-  con sugerencias, citas expandibles, abstención, 503/errores con reintento,
-  cancelación, accesibilidad básica, **mobile first** (sidebar deslizante en
-  móvil, objetivos táctiles ≥ 44 px, zonas seguras) e **instalable (PWA)**.
-- **Las preguntas frecuentes son de ejemplo** (`src/data/faq.ts`,
-  `FAQ_IS_PLACEHOLDER = true`): solo preguntas genéricas, sin respuestas ni datos
-  institucionales. La interfaz muestra «Preguntas de ejemplo en revisión» hasta
-  que Bienestar Universitario valide un listado y la constante pase a `false`.
-- Sin persistencia: ni `localStorage`, ni `sessionStorage`, ni cookies
-  (`UDashboardGroup` con `:persistent="false"`). Recargar borra la conversación.
-- Sin Router, Pinia, cliente HTTP, Markdown, framework de tests ni paquete de iconos.
+- Hecho: chat con conversación por pestaña (`sessionStorage`), «Nueva
+  conversación», preguntas frecuentes dinámicas (`GET /api/faq`, con respaldo
+  estático), estado vacío con sugerencias, citas agrupadas por documento con
+  enlace al PDF en la página citada, copiar respuesta, enlaces clicables,
+  valoración útil/no útil con motivos fijos, abstención según motivo, saludo local sin
+  API, aviso de privacidad (Ley 1581) con exclusión del registro, 503/errores
+  con reintento, cancelación, accesibilidad, **mobile first** e **instalable (PWA)**.
+- Las preguntas frecuentes vienen de la API (uso real + curación en el panel +
+  semillas). Si `/api/faq` falla, se usa `src/data/faq.ts` (8 preguntas que el
+  corpus publicado responde: alimentación 2026-1, Renta Joven, Política de Bienestar).
+- Almacenamiento (solo en `src/lib/chat-storage.ts`, comprobado por test):
+  `sessionStorage` para la conversación (`unitropico.chat.v1`, últimos 40
+  mensajes) y el id de sesión de la pestaña (`unitropico.session.v1`, UUID v4);
+  `localStorage` solo para la preferencia «No guardar mis preguntas»
+  (`unitropico.log-off.v1`). Sin cookies (`UDashboardGroup` con `:persistent="false"`).
+- Sin Router, Pinia, cliente HTTP, Markdown, framework de tests ni paquete de iconos propio (solo la colección lucide empaquetada).
 
 ## Ejecutar con la API local
 
@@ -44,7 +51,19 @@ pnpm lint && pnpm typecheck && pnpm test && pnpm build
 ## Comportamiento
 
 - **Envío único**: prompt, sugerencias del estado vacío y preguntas frecuentes
-  pasan por la misma función (`ask` en `App.vue` → `send` de `useChat`).
+  pasan por la misma función (`ask(question, source)` en `App.vue` → `send` de
+  `useChat`) con su origen: `typed`, `suggestion`, `faq`; «Reintentar» envía `retry`.
+- **Cabeceras de `POST /api/chat`** (el cuerpo v1 no cambia): `X-Chat-Session`
+  (UUID v4 de la pestaña), `X-Chat-Source` y `X-Chat-Log: off` si el estudiante
+  activó «No guardar mis preguntas». De la respuesta se lee `X-Interaction-Id`
+  (32 hex; otro valor → sin valoración).
+- **Saludo local**: «hola», «gracias», «chao»… escritos en el prompt se responden
+  en el navegador sin llamar a la API (`lib/small-talk.ts`, conservador: todo el
+  mensaje debe ser cortesía). Muestra un saludo y 3 preguntas de ejemplo.
+- **Persistencia**: cada transición se guarda en `sessionStorage`; al recargar se
+  restaura la conversación (esquema validado; datos corruptos se ignoran). Una
+  consulta en curso al recargar aparece como fallo con «Reintentar».
+  «Nueva conversación» borra lo guardado.
 - **Prompt**: Enter envía, Shift+Enter inserta salto; 1–500 code points tras
   recortar; contador desde 400; mientras se consulta, el botón pasa a «detener»
   (cancela con `AbortController`) y no se aceptan nuevas preguntas.
@@ -52,9 +71,35 @@ pnpm lint && pnpm typecheck && pnpm test && pnpm build
   abstención; los fallos se excluyen), últimos 6 mensajes, cada uno recortado a
   2000 code points. Las abstenciones se envían con un texto fijo, no con la derivación.
 - **Respuesta**: texto plano interpolado por Vue con `white-space: pre-line`
-  (nunca `v-html`). Citas: título del documento, versión y sección solo si
-  existen, páginas («p. 3» / «pp. 13–14») y cita literal expandible.
-- **Abstención**: aviso neutral + `referral` del backend.
+  (nunca `v-html`); URLs http(s)/www, correos y teléfonos colombianos se
+  convierten en enlaces (`lib/format.ts › linkify`, `LinkifiedText.vue`; solo
+  `https:`/`http:`/`mailto:`/`tel:`). Botón «Copiar respuesta» (texto + fuentes).
+- **Citas**: agrupadas por versión de documento (un PDF), con páginas fusionadas
+  («pp. 3–5, 9»), versión si existe, «Abrir PDF (p. N)» →
+  `/api/sources/{version_id}#page=N` en pestaña nueva, y citas expandibles
+  limpias (sin escapes `1\.`, negritas ni barras de tabla; duplicadas fuera).
+- **Abstención según motivo** (`lib/chat-state.ts › abstentionText`):
+  `small_talk` → saludo + 3 preguntas de ejemplo (sin derivación);
+  `out_of_scope` → mensaje de alcance; `no_evidence`, `model_abstained`,
+  `invalid_output` o desconocido → sugerir reformular + Bienestar;
+  `invalid_citation` → «no pude verificar…»; `stale_source` → reenviar.
+  La derivación (`referral`) se muestra debajo con enlaces.
+- **Valoración** (respuestas y abstenciones con `X-Interaction-Id`): útil/no útil
+  (`aria-pressed`, etiquetas «La respuesta fue útil/no fue útil»); tras «no útil»,
+  motivos fijos opcionales (Incorrecta, Incompleta, No responde a mi pregunta,
+  Desactualizada, Confusa, Otra; sin texto libre). Actualización optimista;
+  si `POST /api/feedback` falla, vuelve al estado anterior con aviso. Revalorar
+  sobrescribe. Estado anunciado por `aria-live`.
+- **Privacidad**: línea bajo el prompt + botón «Privacidad» que abre
+  `PrivacyNotice.vue` (datos, finalidad, conservación, responsable, derechos,
+  interruptor «No guardar mis preguntas»). Responsable, contacto, política y días
+  de conservación vienen del objeto `privacy` de `GET /api/faq`; contacto y
+  política se ocultan si están vacíos (por defecto `data/privacy.ts`).
+- **Preguntas frecuentes**: `useFaq` pide `/api/faq` (timeout 5 s, validación
+  estricta, categorías desconocidas con etiqueta genérica) y, ante cualquier
+  fallo, usa la lista de respaldo. Esqueleto mientras carga; nota «Basadas en las
+  consultas más frecuentes» (`usage`) o «Incluye las consultas más frecuentes»
+  (`mixed`); sin nota para semillas y respaldo.
 - **429 `rate_limited`** (limitador de la API para `POST /chat`): muestra el
   `error.message` del servidor (recortado, ≤ 300 caracteres; si falta o no es
   válido, un texto fijo) con «Reintentar». Un 429 con cuerpo no JSON (p. ej. de
@@ -70,25 +115,35 @@ pnpm lint && pnpm typecheck && pnpm test && pnpm build
 
 ```
 src/
-  App.vue                     UApp (locale es) + UDashboardGroup, skip link
+  App.vue                     UApp (locale es) + UDashboardGroup, skip link, useChat + useFaq
   lib/pwa.ts                  registro del service worker (solo producción)
   components/
-    FaqSidebar.vue            UDashboardSidebar: título, colapsar, nueva conversación, FAQs
-    ChatPanel.vue             UDashboardPanel: encabezado, mensajes, prompt, aria-live
+    FaqSidebar.vue            UDashboardSidebar: título, colapsar, nueva conversación, FAQs dinámicas
+    ChatPanel.vue             UDashboardPanel: encabezado, mensajes, prompt, aria-live, privacidad
     ChatEmptyState.vue        saludo, alcance, sugerencias
-    AssistantMessage.vue      respuesta / abstención / error / cancelada
-    CitationList.vue          fuentes discretas y expandibles (UCollapsible)
-  composables/useChat.ts      estado reactivo en memoria: send, retry, abort, reset
-  lib/chat-state.ts           lógica pura: historial, transiciones, mapeo, anuncios
-  lib/format.ts               páginas y detalles visibles de una cita
-  services/http.ts            fetch nativo inyectable, timeout, errores saneados
-  services/chat.ts            POST /api/chat y validación del contrato v1
+    AssistantMessage.vue      respuesta / abstención / error / cancelada + copiar y valorar
+    CitationList.vue          fuentes agrupadas por PDF, expandibles, «Abrir PDF»
+    LinkifiedText.vue         texto con enlaces (sin HTML)
+    PrivacyNotice.vue         UModal del aviso de privacidad + interruptor
+  composables/useChat.ts      estado reactivo persistido: send, retry, abort, reset, rate, setLogOff
+  composables/useFaq.ts       GET /api/faq con respaldo; isFaq, privacy
+  lib/chat-state.ts           lógica pura: historial, transiciones, mapeo, textos, valoración
+  lib/chat-storage.ts         sessionStorage/localStorage (único módulo con web storage)
+  lib/small-talk.ts           detección local de saludos/agradecimientos/despedidas
+  lib/feedback.ts             etiquetas y textos de la valoración
+  lib/format.ts               páginas, agrupación de citas, limpieza, linkify, sourceUrl
+  services/http.ts            fetch nativo inyectable, timeout, errores saneados, cabeceras, 204
+  services/chat.ts            POST /api/chat, cabeceras X-Chat-*, X-Interaction-Id, validación v1.1
+  services/feedback.ts        POST /api/feedback
+  services/faq.ts             GET /api/faq y validación (incluye `privacy`)
   types/chat.ts               tipos manuales del contrato y de los mensajes
-  data/faq.ts                 preguntas de ejemplo (placeholder)
+  data/faq.ts                 lista de respaldo e iconos por categoría
+  data/privacy.ts             textos del aviso y valores por defecto
   assets/main.css             Tailwind + Nuxt UI, ajustes de tono para contraste
 pwa/sw.js                     plantilla del service worker (el build emite dist/sw.js y dist/admin/sw.js)
 public/manifest.webmanifest   manifest del chat (+ public/admin/manifest.webmanifest, iconos, offline.html)
-worker/index.js               Worker de despliegue: proxy /api/* -> service binding API
+public/robots.txt, sitemap.xml  SEO (Disallow /admin/ y /api/; sitemap solo con `/`)
+worker/index.js               Worker de despliegue: proxy /api/*, caché de /api/faq, PDF desde R2
 public/_headers               cabeceras de seguridad de los Static Assets
 wrangler.jsonc                Worker unitropico-web (assets dist/, run_worker_first /api/*)
 tests/                        node:test; support/load.mjs transpila src/*.ts con `typescript`
@@ -165,7 +220,13 @@ Criterios de instalabilidad consultados (noviembre de 2026):
 
 ## Pruebas
 
-77 pruebas `node:test` (chat, admin, PWA y Worker): validación del contrato (válidos, invariantes rotas,
+Pruebas `node:test` (`pnpm test`; chat, admin, PWA y Worker). Del chat: cabeceras
+`X-Chat-*` e `X-Interaction-Id`, persistencia (ida y vuelta, datos corruptos, tope
+de 40, consulta en curso → fallo, reset), valoración (optimista, rollback, sobrescritura,
+sin id no hay petición, 429), saludo local, `/api/faq` (validador, respaldo ante red,
+503, timeout y JSON inválido, notas, `isFaq`, `privacy`), `linkify`, limpieza y
+agrupación de citas, `sourceUrl`, rutas nuevas del Worker (caché de FAQ, PDF con
+Range/304/404/502) y plantillas (aria-pressed, aviso de privacidad). Además: validación del contrato (válidos, invariantes rotas,
 429 rate_limited, 502/503, basura, claves extra), petición enviada, saneado de errores, timeout vs
 cancelación, historial acotado y recortado, transiciones
 send→answered/abstained/error/cancelada y reintento, una sola consulta en curso,
@@ -174,57 +235,12 @@ estática de ausencia de `v-html`, `innerHTML`, web storage, `console` y `any`; 
 
 ## Limitaciones y pendientes
 
-- **Iconos (pendiente de decisión)**: los `i-lucide-*` se resuelven en runtime
-  desde `api.iconify.design`; no hay colección local (`@iconify-json/lucide`) para
-  no añadir dependencias. Sin red a ese dominio los iconos no se ven (los botones
-  conservan etiqueta o `aria-label`). Opciones: añadir la colección y
-  `icon.clientBundle`, o servir SVG propios.
-- Verificado con Playwright (Chromium 1223, API falsa local, capturas a 360×740,
-  390×844 y 1440×900) y Lighthouse 11.7.1 (accesibilidad, buenas prácticas y PWA
-  = 1 en `/` y en el login de `/admin/`). No verificado: lectores de pantalla,
-  dispositivos iOS/Android reales, integración real con la API/RAG.
-- Las preguntas frecuentes no están validadas por la institución.
-- Despliegue preparado (`wrangler.jsonc`, `worker/`) pero **no ejecutado**.
-
-## Despliegue (Cloudflare Workers + Static Assets, same-origin)
-
-Topología: un único Worker `unitropico-web` (`wrangler.jsonc`) sirve `dist/` como
-Static Assets y, en el mismo origen, reenvía `/api/*` al Worker de la API por el
-service binding `API`. La API no tiene `workers_dev` ni rutas públicas: solo es
-alcanzable a través de este binding. No hay CORS ni orígenes cruzados.
-
-```
-navegador ─► unitropico-web ─┬─ /, /admin/, /assets/*  → Static Assets (dist/ + _headers)
-                             └─ /api/*  (run_worker_first) → worker/index.js
-                                   └─ env.API.fetch(...) → unitropico-api (Python)
-```
-
-- `worker/index.js` (JS plano, sin dependencias; tipado con JSDoc y comprobado por
-  `tsconfig.worker.json` en `pnpm typecheck`) solo expone:
-  `POST /api/chat`, `GET|HEAD /api/health` y `GET|POST|PATCH|DELETE /api/admin/<segmentos
-  [A-Za-z0-9_-]>`. Quita `/api` y conserva método, query, cabeceras
-  (`Authorization`, `Content-Length`, `CF-Connecting-IP`, que la API usa como clave
-  del rate limiting) y cuerpo en streaming. Otras rutas `/api` → 404 (incluidas
-  `/api/retrieval/query`, diagnóstico interno que la UI no usa, y `/api/docs`);
-  método no previsto → 405 con `Allow`; rutas ambiguas (`//`, `%2F`, `%5C`, barra
-  final) → 404; fallo del binding → 502 sin detalles. Rutas sin asset fuera de
-  `/api` → 404 del Worker.
-- En producción Cloudflare fija `CF-Connecting-IP` en la petición entrante, así que
-  el valor reenviado es el del cliente. En `wrangler dev` local no se sobrescribe:
-  un cliente puede enviar el suyo (solo afecta a pruebas locales).
-- **Cabeceras**: `public/_headers` (Vite lo copia a `dist/`) se aplica a los assets:
-  CSP, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`,
-  `X-Frame-Options`, COOP, HSTS; `/assets/*` inmutable (nombres con hash);
-  `/admin` y `/admin/*` con `X-Robots-Tag: noindex, nofollow` y
-  `Cache-Control: no-store`. `_headers` **no** se aplica a respuestas del Worker,
-  por eso `worker/index.js` añade a `/api/*` y a sus 404/405/502 `no-store`,
-  `nosniff`, `noindex` y una CSP `default-src 'none'`.
+- **Iconos**: los `i-lucide-*` van empaquetados en el build (`@iconify-json/lucide` +
+  `icon.clientBundle.scan` en `vite.config.ts`); no hay peticiones a Iconify en runtime.
+  Un icono nuevo debe escribirse como literal `i-lucide-…` para que el escaneo lo incluya.
 - **CSP** (verificada contra `dist/`): sin scripts inline ni `eval` →
   `script-src 'self'`. `style-src 'unsafe-inline'` es necesario porque Nuxt UI/vaul
-  inyectan `<style>` en runtime. `connect-src` permite `api.iconify.design` y
-  `api2.iconify.design` (iconos lucide en runtime) e `img-src data:` (SVG de
-  Iconify como data URI). Al añadir una colección local de iconos, quitar esos
-  orígenes. Sin fuentes ni recursos externos más.
+  inyectan `<style>` en runtime. `connect-src 'self'` e `img-src data:`. Sin fuentes ni recursos externos más.
 - `/admin` y `/admin/index.html` redirigen (307) a `/admin/` (`html_handling:
   auto-trailing-slash`). El panel sigue protegido solo por `ADMIN_TOKEN` en la API;
   Cloudflare Access sobre `/admin/*` y `/api/admin/*` sigue pendiente (ARQUITECTURA).

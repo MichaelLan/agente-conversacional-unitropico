@@ -5,7 +5,8 @@
   "main": "worker/index.js",
   "compatibility_date": "2026-11-08",
   // Custom Domain (zona michaellan.dev en la misma cuenta; Cloudflare crea el DNS y el certificado).
-  // workers.dev sigue activo como URL de respaldo.
+  // workers.dev sigue activo como URL de respaldo. Cuando Cloudflare Access proteja
+  // /admin* y /api/admin*, poner `workers_dev: false` para que esta URL no lo evite.
   "routes": [{ "pattern": "unitropico.michaellan.dev", "custom_domain": true }],
   "workers_dev": true,
   "preview_urls": false,
@@ -19,5 +20,11 @@
   },
   // Debe coincidir con el `name` del Worker de la API (apps/api/wrangler.jsonc).
   // La API no tiene workers_dev ni routes: solo es alcanzable por este binding.
-  "services": [{ "binding": "API", "service": "unitropico-api" }]
+  "services": [{ "binding": "API", "service": "unitropico-api" }],
+  // Mismo bucket que la API (apps/api/wrangler.jsonc). Uso de solo lectura: el
+  // Worker transmite el PDF de versiones publicadas en /api/sources/{version_id}
+  // tras confirmarlo con la API (GET /public/sources/{id}).
+  "r2_buckets": [{ "binding": "DOCUMENTS", "bucket_name": "unitropico-documents" }],
+  // Workers Logs (incluidos en el plan Paid).
+  "observability": { "enabled": true }
 }
