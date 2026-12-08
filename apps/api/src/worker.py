@@ -9,8 +9,14 @@ from unitropico_api.api.rate_limit import (
     early_admin_rejection,
     early_public_body_rejection,
 )
+from unitropico_api.core.logger import configure_logger, get_logger
 from unitropico_api.core.settings import Settings
 from unitropico_api.infra.d1 import D1DocumentRepository
+from unitropico_api.infra.d1_analytics import D1AnalyticsRepository
+from unitropico_api.infra.d1_faq import D1FaqRepository
+from unitropico_api.infra.d1_interactions import D1InteractionRepository
+from unitropico_api.infra.d1_sources import D1SourceRepository
+from unitropico_api.infra.d1_support import D1Access
 from unitropico_api.infra.r2 import R2BlobStore
 from unitropico_api.infra.rate_limit import WorkersRateLimiter
 from unitropico_api.infra.service_binding import (
@@ -19,23 +25,30 @@ from unitropico_api.infra.service_binding import (
     request_binding,
 )
 from unitropico_api.infra.workflow import WorkflowIngestionLauncher
-from unitropico_api.main import create_app
+from unitropico_api.main import create_app, create_maintenance
 from unitropico_api.services.rate_limit import RateLimitGuard
 
 _app = None
 _settings = None
+_log = get_logger()
 
 
-def _compose(env):
-    """Compose once per isolate; bindings are resolved per request."""
-    global _settings
+def _read_settings(env) -> Settings:
+    """Settings from the Worker env vars (never os.environ)."""
     values = {
         name: getattr(env, name)
         for name in Settings.ENV_NAMES
         if getattr(env, name, None) is not None
     }
-    settings = Settings.from_mapping(values)
+    return Settings.from_mapping(values)
+
+
+def _compose(env):
+    """Compose once per isolate; bindings are resolved per request."""
+    global _settings
+    settings = _read_settings(env)
     _settings = settings
+    usage = D1Access(lambda: request_binding("DB"))
     client = RequestScopedRagClient(
         base_url=settings.rag_base_url,
         retrieval_timeout=settings.rag_retrieval_timeout_seconds,
@@ -52,6 +65,14 @@ def _compose(env):
         retrieval_limiter=WorkersRateLimiter(
             lambda: request_binding("RETRIEVAL_LIMITER")
         ),
+        feedback_limiter=WorkersRateLimiter(
+            lambda: request_binding("FEEDBACK_LIMITER")
+        ),
+        interactions=D1InteractionRepository(usage),
+        faq_repo=D1FaqRepository(usage),
+        analytics_repo=D1AnalyticsRepository(usage),
+        sources_repo=D1SourceRepository(usage),
+        rag_probe=client,
     )
     return RequestEnvMiddleware(app)
 
@@ -99,3 +120,24 @@ class Default(WorkerEntrypoint):
             status, headers, body = rejection
             return Response.from_json(body, status=status, headers=headers)
         return await asgi.fetch(_app, request, self.env, self.ctx)
+
+    async def scheduled(self, controller, *_args):
+        """Cron Trigger: retention purge + FAQ recompute; never raises.
+
+        Runs outside the ASGI bridge, so D1 comes from `self.env` directly.
+        Extra positional arguments are accepted in case the runtime passes
+        (env, ctx) as in the module-level handler style.
+        """
+        cron = getattr(controller, "cron", None)
+        try:
+            settings = _settings or _read_settings(self.env)
+            configure_logger(settings.log_level)
+            database = D1Access(lambda: getattr(self.env, "DB", None))
+            service = create_maintenance(settings, D1FaqRepository(database))
+            run = await service.run("cron")
+            _log.info(
+                "scheduled_maintenance cron=%s status=%s", cron, run.get("status")
+            )
+        except Exception as error:  # A cron failure must only be logged.
+            code = getattr(error, "code", None) or type(error).__name__
+            _log.warning("scheduled_maintenance_failed cron=%s error=%s", cron, code)

@@ -152,3 +152,51 @@ def test_docs_flag(expose: bool) -> None:
     app = create_app(settings=Settings(expose_docs=expose))
     for path in ("/docs", "/redoc", "/openapi.json"):
         assert request(app, path)[0]["status"] == (200 if expose else 404)
+
+
+def test_usage_settings_defaults_and_validation() -> None:
+    """Usage-log, FAQ and privacy settings have documented defaults and bounds."""
+    default = Settings.from_mapping({})
+    assert default.interaction_log_enabled is True
+    assert default.retention_days == 180
+    assert default.faq_publish_mode == "auto"
+    assert (default.faq_min_public, default.faq_max_public) == (6, 12)
+    assert default.privacy_controller == "Unitrópico – Bienestar Universitario"
+    assert default.privacy_contact_email == default.privacy_policy_url == ""
+    custom = Settings.from_mapping(
+        {
+            "INTERACTION_LOG_ENABLED": "false",
+            "RETENTION_DAYS": "30",
+            "FAQ_PUBLICATION_MODE": "review",
+            "PRIVACY_CONTACT_EMAIL": "datos@unitropico.edu.co",
+        }
+    )
+    assert custom.interaction_log_enabled is False
+    assert custom.faq_publish_mode == "review"
+    both = {"FAQ_PUBLICATION_MODE": "review", "FAQ_PUBLISH_MODE": "auto"}
+    assert Settings.from_mapping(both).faq_publish_mode == "auto"
+    for bad in (
+        {"RETENTION_DAYS": "29"},
+        {"RETENTION_DAYS": "366"},
+        {"FAQ_PUBLISH_MODE": "manual"},
+        {"FAQ_MIN_PUBLIC": "13"},
+        {"FAQ_MIN_ANSWERED_RATE": "1.5"},
+        {"PRIVACY_POLICY_URL": "http://inseguro.example"},
+        {"PRIVACY_CONTACT_EMAIL": "no es correo"},
+    ):
+        with pytest.raises(ValidationError):
+            Settings.from_mapping(bad)
+
+
+def test_app_composes_without_usage_repositories() -> None:
+    """Default composition: FAQ, feedback and sources answer 503."""
+    from admin_fakes import call
+
+    app = create_app(settings=Settings())
+    for method, path, body in (
+        ("GET", "/faq", None),
+        ("POST", "/feedback", {"interaction_id": "a" * 32, "rating": 1}),
+        ("GET", "/public/sources/ver-1", None),
+    ):
+        status, _, payload = call(app, method, path, body=body)
+        assert (status, payload["error"]["code"]) == (503, "storage_unavailable")

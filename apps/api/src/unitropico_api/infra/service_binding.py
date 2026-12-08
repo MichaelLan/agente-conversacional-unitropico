@@ -1,15 +1,20 @@
 import asyncio
+import re
 from collections.abc import Awaitable, Callable, MutableMapping
 from contextvars import ContextVar
 from typing import Any, Protocol
+from urllib.parse import unquote
 
 from pydantic import BaseModel
 
-from unitropico_api.domain.chat import ChatRequest
+from unitropico_api.domain.chat import MAX_REFERRAL_LENGTH, ChatRequest
 from unitropico_api.domain.errors import MalformedUpstream, UpstreamUnavailable
+from unitropico_api.domain.interactions import RagExtras
 from unitropico_api.domain.retrieval import RetrievalQuery
 
-MAX_REFERRAL_LENGTH = 1000
+HEALTH_TIMEOUT_SECONDS = 3
+_TIMING = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*(?:;.*?\bdur=([0-9]+(?:\.[0-9]+)?))?")
+_MAX_HEADER_INT = 10**9
 
 
 class BindingResponse(Protocol):
@@ -26,7 +31,12 @@ class ServiceBinding(Protocol):
     """Subset of a Workers service binding used by the client."""
 
     async def fetch(
-        self, url: str, *, method: str, headers: dict[str, str], body: str
+        self,
+        url: str,
+        *,
+        method: str,
+        headers: dict[str, str],
+        body: str | None = None,
     ) -> BindingResponse:
         """Send one HTTP request to the bound service."""
         ...
@@ -51,20 +61,51 @@ class RagServiceBindingClient:
 
     async def query(self, request: RetrievalQuery) -> object:
         """Return decoded retrieval JSON; schema validation is the caller's."""
-        return await self._post(
-            "/retrieval/query", request, self._retrieval_timeout, read_referral=False
-        )
+        return (
+            await self._post(
+                "/retrieval/query",
+                request,
+                self._retrieval_timeout,
+                read_referral=False,
+            )
+        )[1]
 
     async def answer(self, request: ChatRequest) -> object:
         """Return decoded answer JSON; the timeout covers retrieval plus LLM."""
-        return await self._post(
+        return (await self.answer_with_extras(request))[0]
+
+    async def answer_with_extras(
+        self, request: ChatRequest
+    ) -> tuple[object, RagExtras]:
+        """Return decoded answer JSON plus the optional RAG metadata headers."""
+        response, payload = await self._post(
             "/answer", request, self._answer_timeout, read_referral=True
+        )
+        return payload, parse_rag_extras(response)
+
+    async def health(self) -> bool:
+        """GET the RAG /health through the binding; True only on 2xx."""
+        try:
+            async with asyncio.timeout(HEALTH_TIMEOUT_SECONDS):
+                response = await self._binding.fetch(
+                    self._base_url + "/health", method="GET", headers={}
+                )
+        except Exception:  # JS exceptions have no common base.
+            return False
+        status = response.status
+        return (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and (200 <= status < 300)
         )
 
     async def _post(
         self, path: str, request: BaseModel, timeout: float, *, read_referral: bool
-    ) -> object:
-        """Post JSON and map transport failures to UpstreamUnavailable."""
+    ) -> tuple[BindingResponse, object]:
+        """Post JSON and map transport failures to UpstreamUnavailable.
+
+        Returns the raw response (for headers) and its decoded JSON.
+        """
         try:
             async with asyncio.timeout(timeout):
                 try:
@@ -85,11 +126,62 @@ class RagServiceBindingClient:
                         referral = await _safe_referral(response)
                     raise UpstreamUnavailable(f"http_{status}", referral)
                 try:
-                    return await response.json()
+                    return response, await response.json()
                 except ValueError:
                     raise MalformedUpstream() from None
         except TimeoutError:
             raise UpstreamUnavailable("TimeoutError") from None
+
+
+def _header(response: object, name: str) -> str | None:
+    """Read one response header, tolerating doubles without headers."""
+    headers = getattr(response, "headers", None)
+    getter = getattr(headers, "get", None)
+    if getter is None:
+        return None
+    try:
+        value = getter(name)
+    except Exception:  # Header access is best-effort metadata.
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _milliseconds(value: str | None) -> int | None:
+    """Parse a non-negative duration or count; None when absent or invalid."""
+    if value is None:
+        return None
+    try:
+        number = round(float(value))
+    except ValueError:
+        return None
+    return number if 0 <= number < _MAX_HEADER_INT else None
+
+
+def parse_rag_extras(response: object) -> RagExtras:
+    """Read the optional WP-R1 headers of a RAG answer.
+
+    ``Server-Timing: rewrite;dur=12, retrieval;dur=340, generation;dur=2100``,
+    ``X-Usage-Total-Tokens: 5321`` and ``X-Retrieval-Question`` (percent-encoded
+    UTF-8, at most 500 characters). Anything malformed is ignored.
+    """
+    timings: dict[str, int | None] = {}
+    for part in (_header(response, "server-timing") or "").split(","):
+        match = _TIMING.match(part)
+        if match and match.group(2) is not None:
+            timings[match.group(1).lower()] = _milliseconds(match.group(2))
+    tokens = (_header(response, "x-usage-total-tokens") or "").strip()
+    question = _header(response, "x-retrieval-question")
+    if question is not None:
+        try:
+            question = unquote(question, errors="strict").strip()[:500] or None
+        except UnicodeDecodeError:
+            question = None
+    return RagExtras(
+        retrieval_question=question,
+        retrieval_ms=timings.get("retrieval"),
+        generation_ms=timings.get("generation"),
+        total_tokens=_milliseconds(tokens) if tokens.isdigit() else None,
+    )
 
 
 async def _safe_referral(response: BindingResponse) -> str | None:
@@ -150,6 +242,18 @@ class RequestScopedRagClient:
     async def answer(self, request: ChatRequest) -> object:
         """Delegate answering to the request's binding."""
         return await self._client().answer(request)
+
+    async def answer_with_extras(
+        self, request: ChatRequest
+    ) -> tuple[object, RagExtras]:
+        """Delegate answering and keep the RAG metadata headers."""
+        return await self._client().answer_with_extras(request)
+
+    async def health(self) -> bool:
+        """Probe the RAG /health; False when the binding is missing."""
+        if request_binding(self._binding_name) is None:
+            return False
+        return await self._client().health()
 
 
 Scope = MutableMapping[str, Any]

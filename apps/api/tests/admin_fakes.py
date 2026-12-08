@@ -18,7 +18,9 @@ from unitropico_api.domain.admin import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-MIGRATION = REPO_ROOT / "infra" / "d1" / "migrations" / "0001_initial.sql"
+MIGRATIONS_DIR = REPO_ROOT / "infra" / "d1" / "migrations"
+# Every NNNN_*.sql in order, like wrangler and apps/rag/tests/d1_support.py.
+MIGRATIONS = sorted(MIGRATIONS_DIR.glob("[0-9][0-9][0-9][0-9]_*.sql"))
 TOKEN = "s3cr3t-admin-token-xyz"
 AUTH = {"authorization": f"Bearer {TOKEN}"}
 
@@ -53,13 +55,17 @@ class FakeD1:
     """In-memory sqlite with the real migration, mimicking the D1 binding."""
 
     def __init__(self) -> None:
-        """Apply infra/d1/migrations/0001_initial.sql or fail clearly."""
-        if not MIGRATION.is_file():
-            pytest.fail(f"No se encontró la migración D1 real en {MIGRATION}")
-        self.conn = sqlite3.connect(":memory:", isolation_level=None)
+        """Apply every infra/d1/migrations/NNNN_*.sql in order or fail clearly."""
+        if not MIGRATIONS or MIGRATIONS[0].name != "0001_initial.sql":
+            pytest.fail(f"No se encontraron las migraciones D1 en {MIGRATIONS_DIR}")
+        # The worker tests drive the app from a thread (asyncio.to_thread).
+        self.conn = sqlite3.connect(
+            ":memory:", isolation_level=None, check_same_thread=False
+        )
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.executescript(MIGRATION.read_text())
+        for migration in MIGRATIONS:
+            self.conn.executescript(migration.read_text())
         self.broken = False
 
     def prepare(self, sql: str) -> FakeStatement:
@@ -262,4 +268,8 @@ def call(
     asyncio.run(app(scope, receive, send))
     response_headers = {k.decode(): v.decode() for k, v in messages[0]["headers"]}
     payload = b"".join(m.get("body", b"") for m in messages[1:])
-    return messages[0]["status"], response_headers, json.loads(payload)
+    return (
+        messages[0]["status"],
+        response_headers,
+        json.loads(payload) if payload else None,
+    )

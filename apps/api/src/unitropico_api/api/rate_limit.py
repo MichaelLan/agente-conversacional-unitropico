@@ -1,17 +1,17 @@
-import posixpath
 import re
 from collections.abc import Callable
 
 from fastapi import Depends, FastAPI, Request, params
 from fastapi.responses import JSONResponse
-from fastapi.security.utils import get_authorization_scheme_param
 
 from unitropico_api.api.admin import (
     ADMIN_PREFIX,
-    check_admin_token,
+    Rejection,
+    bearer_rejection,
+    error_body,
     is_upload_request,
+    normalize_path,
 )
-from unitropico_api.domain.admin import AdminDisabled, AdminError
 from unitropico_api.services.rate_limit import RateLimitGuard
 
 CLIENT_IP_HEADER = "cf-connecting-ip"
@@ -19,18 +19,20 @@ RETRY_AFTER_SECONDS = 60
 RATE_LIMITED_MESSAGE = (
     "Has realizado muchas consultas seguidas. Espera un momento e inténtalo de nuevo."
 )
-PUBLIC_POST_PATHS = frozenset({"/chat", "/retrieval/query"})
 # /chat allows 500 + 6 x 2000 code points (~50 KB of UTF-8 at worst); 64 KiB
 # leaves room for JSON overhead while refusing oversized bodies before buffering.
 MAX_PUBLIC_BODY_BYTES = 64 * 1024
-_SLASHES = re.compile(r"/{2,}")
+# A feedback body is ~120 bytes; 1 KiB is generous.
+MAX_FEEDBACK_BODY_BYTES = 1024
+# Body limit of each public POST route.
+PUBLIC_POST_LIMITS = {
+    "/chat": MAX_PUBLIC_BODY_BYTES,
+    "/retrieval/query": MAX_PUBLIC_BODY_BYTES,
+    "/feedback": MAX_FEEDBACK_BODY_BYTES,
+}
+PUBLIC_POST_PATHS = frozenset(PUBLIC_POST_LIMITS)
 
 Body = dict[str, object]
-
-
-def error_body(code: str, message: str) -> dict[str, dict[str, str]]:
-    """Public error envelope, same shape as the admin one."""
-    return {"error": {"code": code, "message": message}}
 
 
 class PublicRejection(Exception):
@@ -81,18 +83,21 @@ def early_public_body_rejection(
     method: str,
     path: str,
     header: Callable[[str], str | None],
-    max_bytes: int = MAX_PUBLIC_BODY_BYTES,
-) -> tuple[int, dict[str, str], dict[str, dict[str, str]]] | None:
+    max_bytes: int | None = None,
+) -> Rejection | None:
     """Refuse oversized public POST bodies from the headers alone.
 
     The Workers ASGI bridge buffers the body before FastAPI runs. For POST
-    /chat and /retrieval/query: 413 when Content-Length exceeds `max_bytes`,
-    411 when it is missing (or invalid) on a chunked body. Returns
-    (status, headers, body) or None to continue.
+    /chat, /retrieval/query and /feedback: 413 when Content-Length exceeds
+    `max_bytes` (default: the route's PUBLIC_POST_LIMITS entry, 64 KiB or
+    1 KiB for /feedback), 411 when it is missing (or invalid) on a chunked
+    body. Returns (status, headers, body) or None to continue.
     """
-    normalized = posixpath.normpath(_SLASHES.sub("/", path))
+    normalized = normalize_path(path)
     if method.upper() != "POST" or normalized not in PUBLIC_POST_PATHS:
         return None
+    if max_bytes is None:
+        max_bytes = PUBLIC_POST_LIMITS[normalized]
     length = (header("content-length") or "").strip()
     if length.isascii() and length.isdigit():
         if int(length) > max_bytes:
@@ -130,9 +135,6 @@ def admin_body_limit(method: str, normalized_path: str) -> int:
     return MAX_ADMIN_BODY_BYTES
 
 
-Rejection = tuple[int, dict[str, str], dict[str, dict[str, str]]]
-
-
 def early_admin_rejection(
     method: str,
     path: str,
@@ -148,21 +150,14 @@ def early_admin_rejection(
     `admin_body_limit` (64 KiB; 256 KiB for POST .../page-overrides). Uploads
     have their own check; other paths continue.
     """
-    normalized = posixpath.normpath(_SLASHES.sub("/", path))
+    normalized = normalize_path(path)
     if is_upload_request(method, path) or not (
         normalized == ADMIN_PREFIX or normalized.startswith(ADMIN_PREFIX + "/")
     ):
         return None
-    scheme, supplied = get_authorization_scheme_param(header("authorization"))
-    try:
-        check_admin_token(
-            token.encode() if token else None,
-            supplied if scheme.lower() == "bearer" else None,
-        )
-    except AdminError as error:
-        status = 503 if isinstance(error, AdminDisabled) else 401
-        headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
-        return status, headers, error_body(error.code, error.message)
+    rejection = bearer_rejection(header, token)
+    if rejection is not None:
+        return rejection
     if method.upper() not in ADMIN_BODY_METHODS:
         return None
     if max_bytes is None:

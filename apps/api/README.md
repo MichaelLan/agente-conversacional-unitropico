@@ -28,7 +28,9 @@ según la arquitectura. Toda función y clase propia lleva docstring.
 
 - `unitropico_api.main.create_app(*, settings=None, rag_client=None,
   chat_client=None, documents=None, blobs=None, ingestion=None,
-  chat_limiter=None, retrieval_limiter=None)` es la factory
+  chat_limiter=None, retrieval_limiter=None, feedback_limiter=None,
+  interactions=None, faq_repo=None, analytics_repo=None, sources_repo=None,
+  rag_probe=None)` es la factory
   ASGI (sin limitadores no hay rate limiting, salvo `RATE_LIMIT_REQUIRED`); sin puertos admin, `/admin/*` responde 503 `storage_unavailable`. Sin `settings` usa
   `Settings.from_mapping(os.environ)`; el Worker pasa settings propios. Solo
   `main.py` y `worker.py` conocen `Settings`; servicios e infra reciben por
@@ -64,7 +66,164 @@ según la arquitectura. Toda función y clase propia lleva docstring.
   - 413 `payload_too_large` (Content-Length > 64 KiB) / 411 `length_required`
     (cuerpo chunked sin Content-Length), mismo sobre `{"error":...}`, decididos
     en el Worker antes de leer el cuerpo.
-  El historial no se persiste.
+  El historial no se persiste. Contrato v1.1: `reason` también admite
+  `out_of_scope` (pregunta ajena al bienestar universitario) y `small_talk`
+  (saludo o agradecimiento que el RAG responde sin recuperación ni LLM); ambos
+  son `abstained` con `referral` y la API los reenvía sin cambios.
+
+## Analítica de uso, valoraciones y FAQ (migración `0002_usage_analytics.sql`)
+
+Registro seudónimo de preguntas para analítica y FAQ basadas en el uso real.
+No se guardan respuestas, historial, user agent ni IP. Sin coste de LLM ni
+embeddings: todo es SQL y Python puro (`domain/questions.py`).
+
+**Registro de `/chat`** (`services/interactions.py`, `infra/d1_interactions.py`):
+- Cabeceras opcionales (valores inválidos se ignoran, nunca 4xx):
+  `X-Chat-Session` (UUID v4 por pestaña, de `sessionStorage`),
+  `X-Chat-Source` `typed|faq|suggestion|retry` (por defecto `typed`) y
+  `X-Chat-Log: off` (exclusión voluntaria: fila solo con métricas, sin texto).
+- Respuesta: `X-Interaction-Id: <32 hex>` en 200, 502 y 503 (no en
+  411/413/422/429 ni con `INTERACTION_LOG_ENABLED=false`). El cuerpo JSON no
+  cambia.
+- La fila se escribe **después** de enviar la respuesta (`BackgroundTasks` de
+  FastAPI). Verificado en el SDK empaquetado (`workers-runtime-sdk` 1.9.6,
+  `workers/asgi.py`): `process_request` ejecuta la app completa en una tarea y
+  `fetch` la mantiene viva con `wait_until` si no terminó al devolver la
+  respuesta; `RequestEnvMiddleware` envuelve toda la llamada ASGI, así que
+  `request_binding("DB")` resuelve también en la tarea de fondo. Pendiente de
+  confirmar con `pywrangler dev` y D1 local.
+- El registrador nunca lanza: un fallo deja `interaction_log_failed
+  error=<Tipo>` (WARNING), sin texto de la pregunta.
+- Antes de guardar: NFKC, limpieza y `scrub_pii` (correos → `[correo]`, URLs →
+  `[enlace]`, ≥ 7 dígitos con separadores y `+` opcional (cédula, celular,
+  código) → `[número]`, nombre tras «me llamo», «mi nombre es» o «soy» sin
+  importar mayúsculas → `[nombre]`; una lista de condiciones conserva «soy
+  estudiante», «soy de primer semestre», «soy víctima…»). `pii_redacted = 1`
+  impide que ese texto llegue a una FAQ.
+- `client_hash = HMAC_SHA256(RATE_LIMIT_SALT, "analytics-v1|<día UTC>|<IPv4 o
+  IPv6 /64>")[:16]`: rota cada día y no enlaza a una persona entre días.
+  `session_hash = HMAC(salt, "session-v1|<uuid>")[:16]`. **Configure
+  `RATE_LIMIT_SALT`**: con el salt por defecto (público) el hash diario de una
+  IPv4 sería reversible por fuerza bruta.
+- Con el binding RAG real se guardan además los metadatos opcionales (WP-R1)
+  leídos de cabeceras de `/answer`: `Server-Timing` (`retrieval`/`generation`
+  `dur` → `retrieval_ms`/`generation_ms`), `X-Usage-Total-Tokens` y
+  `X-Retrieval-Question` (UTF-8 percent-encoded, ≤ 500, también depurado; el
+  RAG solo la envía para preguntas reformuladas como autónomas, y sin ella
+  `retrieval_question` queda `NULL`). Cabeceras ausentes o mal formadas se
+  ignoran.
+- Seguimientos (`history` no vacío) y `small_talk` no tienen firma: nunca son FAQ.
+
+**`POST /feedback`** (público, `FEEDBACK_LIMITER`, cuerpo ≤ 1 KiB):
+`{"interaction_id": "<32 hex>", "rating": 1|-1, "reason"?: null|incorrect|incomplete|not_relevant|outdated|unclear|other}`;
+`reason` solo con `-1`, tipos estrictos, sin campos extra. 204 sin cuerpo
+también para ids desconocidos (sin oráculo; los huérfanos se purgan). Reenviar
+sobrescribe. 422 (`{"detail": ...}` de FastAPI), 429 `rate_limited`, 413/411
+tempranos, 503 `storage_unavailable`.
+
+**`GET /faq`** (público, también HEAD):
+
+```json
+{"generated_at": "2026-12-07T06:17:03Z", "source": "usage|mixed|seed",
+ "categories": [{"id": "renta_joven", "label": "Renta Joven",
+                 "questions": [{"id": "seed-renta-joven-1",
+                                "text": "¿Qué es Renta Joven y quién puede inscribirse?"}]}],
+ "suggestions": [{"id": "...", "text": "..."}],
+ "privacy": {"controller": "Unitrópico – Bienestar Universitario",
+             "contact_email": null, "policy_url": null, "retention_days": 180}}
+```
+
+Categorías en orden de catálogo (`apoyos`, `convocatorias`, `requisitos`,
+`renta_joven`, `bienestar`, `tramites`, `becas`, `otros`), vacías omitidas;
+`suggestions` = 4 primeras del orden público. Lista pública: entradas
+`approved`; las automáticas solo si se preguntaron en los últimos
+`FAQ_WINDOW_DAYS` con tasa de respuesta ≥ `FAQ_MIN_ANSWERED_RATE`; orden:
+fijadas, `position` (nulos al final), `ask_count`; máximo `FAQ_MAX_PUBLIC`.
+Mientras haya menos de `FAQ_MIN_PUBLIC` entradas reales se añaden las semillas
+aprobadas (las 8 de la migración); con ≥ 6 reales solo quedan las semillas
+fijadas. Cabeceras `Cache-Control: public, max-age=300,
+stale-while-revalidate=86400` y `ETag` (sha256 del contenido sin
+`generated_at`); `If-None-Match` → 304. Fallo de D1 → 503
+`storage_unavailable` (el web usa su lista estática).
+
+**`GET /public/sources/{version_id}`** (interno, solo para el Worker web; no se
+expone en el proxy): 200 `{version_id, r2_key, filename, bytes, sha256, title}`
+solo si la versión está `published` (`filename` = slug ASCII de título +
+etiqueta + `.pdf`); id mal formado, desconocido o no publicado → 404
+`not_found`.
+
+**Generación de FAQ** (`services/maintenance.py`): se agrupan por `signature`
+(tokens ordenados tras plegado, cortesías, stopwords sin los interrogativos,
+plural ligero y mapa de sinónimos; `None` si vacía o > 12 tokens) las filas
+`typed`, no seguimiento y con texto de la ventana. Los 300 grupos mayores se
+fusionan por enlace completo (sin encadenar): una firma se une a un grupo solo
+si es `similar` a todos sus miembros libres y, si el grupo ya es una entrada, a
+su firma propia o a un alias admin (los alias cron no anclan). `similar`: nunca
+si los tokens distintos incluyen una intención (interrogativo, requisito,
+monto, inscripción, fechas…); si no, Jaccard ≥ 0,75 o subconjunto con
+|menor| ≥ 3 y diferencia ≤ 1. Así «renta joven», «requisitos/inscripción/
+fechas/monto renta joven» quedan separadas y «¿Cuánto es la beca?» no absorbe
+«…de transporte». Un alias admin o cron siempre atribuye su firma a su entrada
+y dos entradas distintas nunca se fusionan. Candidata: ≥ `FAQ_MIN_COUNT` (3)
+preguntas, ≥ `FAQ_MIN_CLIENTS` (3) preguntantes distintos (filas que comparten
+`session_hash` o `client_hash` diario cuentan como uno: una pestaña usada dos
+días cuenta una vez), tasa de respuesta ≥ 0,6 y `down ≤ up + 2`. El texto
+mostrado es la variante más frecuente sin PII (ni marcada, ni con `[nombre]`
+u otro marcador, ni que `scrub_pii` volvería a depurar). Con
+`FAQ_PUBLISH_MODE=auto` (por defecto) se publica `approved` si existe esa
+variante y no está en la lista de bloqueo; si no, queda `candidate`; con
+`review`, siempre `candidate`. Cada ejecución reescribe las estadísticas de
+todas las entradas; nunca cambia `status`, `pinned`, `position` ni un texto
+editado, y la pregunta de una entrada aprobada u oculta tampoco: la nueva
+redacción (solo si es limpia) va a `auto_question` y solo una candidata auto
+sin editar adopta su texto. Al empezar, las ejecuciones `running` de hace más
+de 5 min pasan a `failed` con `error_code = 'stale'`. Clics en FAQ,
+sugerencias y reintentos no cuentan (los clics se cuentan aparte en `clicks`).
+5 000 filas sintéticas se procesan en < 2 s en CPython (test).
+
+**Retención**: `RETENTION_DAYS` (180, 30..365) borra interacciones y su
+valoración (lotes de 1000), valoraciones huérfanas > 1 día y ejecuciones de
+mantenimiento > 365 días.
+
+**Cron**: `triggers.crons ["17 */6 * * *"]` → `Default.scheduled(controller,
+*args)`. El SDK Python no define `scheduled`; el glue de workerd
+(`python-entrypoint-helper`, visto en las cadenas del binario local) incluye
+`scheduled` entre los handlers admitidos de la clase `Default` y le pasa el
+controlador (se aceptan argumentos extra por si llegan `env, ctx`). Usa
+`self.env.DB` directamente (fuera del bridge ASGI), registra la ejecución en
+`maintenance_runs` y nunca lanza. Respaldo manual: `POST /admin/faq/recompute`.
+Prueba local: `pywrangler dev --test-scheduled` y
+`curl "http://localhost:8787/__scheduled?cron=17+*/6+*+*+*"`.
+
+**Admin** (mismo token y comprobación temprana que `/admin/*`; `days` ∈ {7,
+30, 90}, por defecto 30; días en UTC):
+
+| Método y ruta | Parámetros | Respuesta |
+| --- | --- | --- |
+| `GET /admin/analytics/summary` | `days` | `{window_days, totals:{questions, answered, abstained, unavailable, small_talk, out_of_scope, abstention_rate, unavailable_rate, followup_rate, opted_out, feedback_up, feedback_down, satisfaction_rate}, latency_ms:{p50,p95}, tokens:{total, per_answer_avg} o null, daily:[{date, questions, answered, abstained, unavailable}], reasons:[{reason,count}], top_documents:[{document_id,title,citations}], last_run}` |
+| `GET /admin/analytics/questions` | `days`, `status` (all, answered, abstained), `sort` (count, recent), `limit` 1..100 (50), `offset` | `{groups:[{signature, example, count, distinct_clients, answered, abstained, top_reason, last_asked_at, up_votes, down_votes, faq_id}], total}` |
+| `GET /admin/interactions` | `days`, `status` (all, answered, abstained, unavailable), `rating` (up, down, any, none), `q` ≤ 100, `limit` 1..100, `cursor` | `{items:[{id, created_at, question, retrieval_question, status, reason, source, is_followup, citation_count, cited_document_ids, latency_ms, total_tokens, feedback:{rating,reason} o null}], next_cursor}` |
+| `DELETE /admin/interactions/{id}` | 32 hex | 204 (borra también su valoración); 404 |
+| `GET /admin/faq` | `status` (candidate, approved, hidden, all) | `{entries:[FaqEntryAdmin], categories:[{id,label}], publish_mode}` |
+| `POST /admin/faq` | `{question 3..200, category, pinned?, position? 0..999 o null}` | 201 `FaqEntryAdmin` (`manual`, `approved`) |
+| `PATCH /admin/faq/{id}` | subconjunto no vacío de `{question, category, status, pinned, position}` | `FaqEntryAdmin`; editar el texto pone `edited`; cambiar `status` pone `reviewed_at` |
+| `DELETE /admin/faq/{id}` | | 204 manual; 409 `faq_not_deletable` (auto o semilla: ocultar) |
+| `POST /admin/faq/{id}/merge` | `{into}` | `FaqEntryAdmin` destino; 409 `faq_merge_invalid` consigo misma |
+| `POST /admin/faq/recompute` | | `MaintenanceRun`; 409 `run_in_progress` si otra empezó hace < 5 min |
+| `GET /admin/health` | | `{d1: ok/error, rag: ok/error, last_run}` |
+
+`FaqEntryAdmin` = todas las columnas de `faq_entries` (`edited` y `pinned`
+booleanos) + `aliases: [signature]`. `MaintenanceRun = {id, trigger_kind,
+started_at, finished_at, status, purged_rows, groups_seen, candidates_new,
+entries_updated, error_code}`. Tasas en [0, 1] con 4 decimales o `null` si el
+denominador es 0; `abstention_rate` excluye `small_talk` del numerador y del
+denominador; latencias p50/p95 por rango más cercano sobre `answered` y
+`abstained`.
+
+**Revisión legal pendiente**: las preguntas pueden revelar datos sensibles
+(Ley 1581 de 2012, art. 5) sin identidad asociada; el aviso de privacidad y el
+responsable (`PRIVACY_*`) deben validarlos Unitrópico. Esto no es asesoría
+legal.
 
 ## Administración (`/admin`, contrato v1 de `docs/IMPLEMENTATION_STATUS.md` sec. 4b)
 
@@ -333,6 +492,17 @@ sobre de error que el resto de `/admin/*`.
 | `ADMIN_MAX_UPLOAD_BYTES` | `26214400` | Límite del PDF subido (≤ 50 MB: la ingesta rechaza PDFs mayores) |
 | `RATE_LIMIT_SALT` | `unitropico-rate-limit-v1` | **Secret** opcional: salt del hash de la IP usado como clave del limitador |
 | `RATE_LIMIT_REQUIRED` | `false` | `true`: limitador ausente o fallido → 503 (fail-closed) en vez de dejar pasar |
+| `INTERACTION_LOG_ENABLED` | `true` | Interruptor del registro de uso; `false`: sin fila ni `X-Interaction-Id` |
+| `RETENTION_DAYS` | `180` | 30..365; purga de interacciones y valoraciones |
+| `FAQ_WINDOW_DAYS` | `90` | Ventana de estadísticas y frescura de FAQ (7..365) |
+| `FAQ_MIN_COUNT` / `FAQ_MIN_CLIENTS` | `3` / `3` | Umbrales de candidata (preguntas / preguntantes distintos) |
+| `FAQ_MIN_ANSWERED_RATE` | `0.6` | Tasa mínima de respuesta (0..1) |
+| `FAQ_MIN_PUBLIC` / `FAQ_MAX_PUBLIC` | `6` / `12` | Relleno con semillas / tamaño máximo de la lista pública |
+| `FAQ_MAX_GROUPS` | `300` | Grupos considerados por ejecución |
+| `FAQ_PUBLISH_MODE` | `auto` | `auto` o `review`; también se acepta el alias `FAQ_PUBLICATION_MODE` (gana `FAQ_PUBLISH_MODE`) |
+| `PRIVACY_CONTROLLER` | `Unitrópico – Bienestar Universitario` | Responsable mostrado en `GET /faq` |
+| `PRIVACY_CONTACT_EMAIL` | vacío | Correo de contacto; vacío → `null` |
+| `PRIVACY_POLICY_URL` | vacío | URL `https://` de la política de datos; vacío → `null` |
 
 El secret se crea con `wrangler secret put ADMIN_TOKEN` (no ejecutado; requiere
 login y el Worker desplegado). Para desarrollo local, en `.dev.vars` (ignorado
@@ -342,8 +512,11 @@ Bindings (`wrangler.jsonc`): `RAG` (service binding), `DB` (D1 `unitropico`,
 `migrations_dir: ../../infra/d1/migrations`; **`database_id` es un placeholder**
 `REPLACE_WITH_D1_DATABASE_ID` hasta crear la base), `DOCUMENTS` (R2
 `unitropico-documents`) e `INGESTION` (Workflow `ingestion`, clase
-`IngestionWorkflow`, script `unitropico-ingestion`), `CHAT_LIMITER` y
-`RETRIEVAL_LIMITER` y `ADMIN_AUTH_LIMITER` (Rate Limiting, ver abajo). Claves verificadas contra
+`IngestionWorkflow`, script `unitropico-ingestion`), `CHAT_LIMITER`,
+`RETRIEVAL_LIMITER`, `ADMIN_AUTH_LIMITER` y `FEEDBACK_LIMITER` (Rate Limiting,
+ver abajo). Además: `triggers.crons ["17 */6 * * *"]`, `vars` con los valores
+de uso por defecto, `observability {enabled: true, head_sampling_rate: 1}`
+(Workers Logs) y `preview_urls: false`. Claves verificadas contra
 `config-schema.json` de Wrangler 4.165.0 (cache npx local; el archivo valida
 con `jsonschema` contra ese esquema).
 
@@ -361,6 +534,7 @@ simultáneos) y cada `/chat` cuesta una llamada al LLM (ARQUITECTURA.md §6).
 | `CHAT_LIMITER` | `POST /chat` | 20 peticiones / 60 s por cliente | `"1001"` |
 | `RETRIEVAL_LIMITER` | `POST /retrieval/query` | 30 peticiones / 60 s por cliente | `"1002"` |
 | `ADMIN_AUTH_LIMITER` | `/admin/*`, solo intentos fallidos (401) | 10 / 60 s por cliente | `"1003"` |
+| `FEEDBACK_LIMITER` | `POST /feedback` | 30 peticiones / 60 s por cliente | `"1004"` |
 
 Trade-off del NAT de campus: el chat sube de 10 a 20 por minuto porque muchos
 estudiantes pueden compartir una IP pública; si aparecen 429 legítimos, ajustar
@@ -377,7 +551,7 @@ no pasan por ningún limitador.
 Wrangler 4.165.0 y la documentación) y redesplegar; el código no conoce los
 valores. `namespace_id` es una cadena con un entero positivo **único en la
 cuenta** (dos bindings con el mismo id comparten contadores, incluso entre
-Workers): revisar que `1001`/`1002`/`1003` no estén en uso antes de desplegar.
+Workers): revisar que `1001`/`1002`/`1003`/`1004` no estén en uso antes de desplegar.
 `Retry-After` es fijo a 60 (el periodo máximo); si se usa `period: 10` sigue
 siendo una cota superior válida.
 
@@ -561,7 +735,7 @@ de recursos remotos. Ingesta, OCR, frontend, generación LLM y publicación de
 corpus quedan fuera de este cambio.
 
 **Admin**: probado solo con dobles en memoria. El adaptador D1 se ejecuta contra
-sqlite3 con la migración real `infra/d1/migrations/0001_initial.sql` (triggers,
+sqlite3 con todas las migraciones reales de `infra/d1/migrations` en orden (triggers,
 CHECK y UNIQUE reales), imitando la forma `{"results": [...]}` de D1. No se ha
 verificado en workerd ni contra bindings reales: la conversión de `bytes` a
 `Uint8Array` en `R2.put`, los kwargs como objeto de opciones, el texto exacto de

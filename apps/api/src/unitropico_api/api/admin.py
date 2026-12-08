@@ -64,7 +64,7 @@ def error_body(code: str, message: str) -> dict[str, dict[str, str]]:
     return {"error": {"code": code, "message": message}}
 
 
-def _invalid(error: ValidationError | RequestValidationError) -> InvalidInput:
+def invalid_input(error: ValidationError | RequestValidationError) -> InvalidInput:
     """Summarize validation errors in Spanish without echoing input values."""
     fields, notes = [], []
     for item in error.errors():
@@ -105,28 +105,23 @@ def make_admin_auth(token: str | None):
 UPLOAD_PATH = ADMIN_PREFIX + "/uploads"
 _SLASHES = re.compile(r"/{2,}")
 
+Rejection = tuple[int, dict[str, str], dict[str, dict[str, str]]]
+
+
+def normalize_path(path: str) -> str:
+    """Collapse repeated slashes and dot segments, as the router would see it."""
+    return posixpath.normpath(_SLASHES.sub("/", path))
+
 
 def is_upload_request(method: str, path: str) -> bool:
     """Whether the request is a POST to /admin/uploads (slashes normalized)."""
-    normalized = posixpath.normpath(_SLASHES.sub("/", path))
-    return method.upper() == "POST" and normalized == UPLOAD_PATH
+    return method.upper() == "POST" and normalize_path(path) == UPLOAD_PATH
 
 
-def early_upload_rejection(
-    method: str,
-    path: str,
-    header: Callable[[str], str | None],
-    token: str | None,
-    max_bytes: int,
-) -> tuple[int, dict[str, str], dict[str, dict[str, str]]] | None:
-    """Decide from headers alone whether an upload is refused before reading it.
-
-    The Workers ASGI bridge buffers the whole body before FastAPI runs, so the
-    worker calls this first. Order: 503 (no token), 401, 411 (no Content-Length),
-    413 (too large). Returns (status, headers, body) or None to continue.
-    """
-    if not is_upload_request(method, path):
-        return None
+def bearer_rejection(
+    header: Callable[[str], str | None], token: str | None
+) -> Rejection | None:
+    """Check `Authorization: Bearer` from headers alone: 503, 401 or None."""
     scheme, supplied = get_authorization_scheme_param(header("authorization"))
     try:
         check_admin_token(
@@ -137,6 +132,27 @@ def early_upload_rejection(
         status = 503 if isinstance(error, AdminDisabled) else 401
         headers = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
         return status, headers, error_body(error.code, error.message)
+    return None
+
+
+def early_upload_rejection(
+    method: str,
+    path: str,
+    header: Callable[[str], str | None],
+    token: str | None,
+    max_bytes: int,
+) -> Rejection | None:
+    """Decide from headers alone whether an upload is refused before reading it.
+
+    The Workers ASGI bridge buffers the whole body before FastAPI runs, so the
+    worker calls this first. Order: 503 (no token), 401, 411 (no Content-Length),
+    413 (too large). Returns (status, headers, body) or None to continue.
+    """
+    if not is_upload_request(method, path):
+        return None
+    rejection = bearer_rejection(header, token)
+    if rejection is not None:
+        return rejection
     length = (header("content-length") or "").strip()
     if not length.isascii() or not length.isdigit():
         return (
@@ -175,7 +191,7 @@ def install_admin_error_handlers(app: FastAPI) -> None:
         assert isinstance(error, RequestValidationError)
         if not request.url.path.startswith(ADMIN_PREFIX + "/"):
             return await request_validation_exception_handler(request, error)
-        return await admin_error(request, _invalid(error))
+        return await admin_error(request, invalid_input(error))
 
     app.add_exception_handler(AdminError, admin_error)
     app.add_exception_handler(RequestValidationError, validation_error)
@@ -242,7 +258,7 @@ def create_admin_router(service: AdminService, token: str | None) -> APIRouter:
         try:
             patch = VersionPatch.model_validate_json(await request.body())
         except ValidationError as error:
-            raise _invalid(error) from None
+            raise invalid_input(error) from None
         return await service.update_metadata(version_id, patch)
 
     @router.post("/versions/{version_id}/publish", response_model=VersionView)
@@ -292,7 +308,7 @@ def create_admin_router(service: AdminService, token: str | None) -> APIRouter:
         try:
             body = CorrectionCreate.model_validate_json(await request.body())
         except ValidationError as error:
-            raise _invalid(error) from None
+            raise invalid_input(error) from None
         return await service.create_correction(version_id, body)
 
     @router.delete(
@@ -337,7 +353,7 @@ def create_admin_router(service: AdminService, token: str | None) -> APIRouter:
         try:
             body = OverrideCreate.model_validate_json(await request.body())
         except ValidationError as error:
-            raise _invalid(error) from None
+            raise invalid_input(error) from None
         return await service.create_override(version_id, body)
 
     @router.delete(

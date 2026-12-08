@@ -2,13 +2,19 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+# Contract v1.1 adds out_of_scope (unrelated to university welfare) and
+# small_talk (greeting/thanks answered by RAG without retrieval or LLM).
 AbstainReason = Literal[
     "no_evidence",
     "model_abstained",
     "invalid_output",
     "invalid_citation",
     "stale_source",
+    "out_of_scope",
+    "small_talk",
 ]
+# Longest referral accepted from RAG (answers and 503 bodies).
+MAX_REFERRAL_LENGTH = 1000
 
 
 class ChatMessage(BaseModel):

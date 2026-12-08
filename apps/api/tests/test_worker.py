@@ -111,6 +111,7 @@ def test_local_worker_configuration() -> None:
         "compatibility_date": "2026-11-08",
         "compatibility_flags": ["python_workers"],
         "workers_dev": False,
+        "preview_urls": False,
         "services": [{"binding": "RAG", "service": "unitropico-rag"}],
         "d1_databases": [
             {
@@ -145,10 +146,25 @@ def test_local_worker_configuration() -> None:
                 "namespace_id": "1003",
                 "simple": {"limit": 10, "period": 60},
             },
+            {
+                "name": "FEEDBACK_LIMITER",
+                "namespace_id": "1004",
+                "simple": {"limit": 30, "period": 60},
+            },
         ],
+        "triggers": {"crons": ["17 */6 * * *"]},
+        "vars": {
+            "INTERACTION_LOG_ENABLED": "true",
+            "RETENTION_DAYS": "180",
+            "FAQ_PUBLISH_MODE": "auto",
+            "FAQ_MIN_CLIENTS": "3",
+            "PRIVACY_CONTROLLER": "Unitrópico – Bienestar Universitario",
+        },
+        "observability": {"enabled": True, "head_sampling_rate": 1},
     }
     migrations = ROOT / config["d1_databases"][0]["migrations_dir"]
     assert (migrations / "0001_initial.sql").is_file()
+    assert (migrations / "0002_usage_analytics.sql").is_file()
     assert "ADMIN_TOKEN" not in json.dumps(config)
 
 
@@ -342,3 +358,48 @@ def test_worker_throttles_failed_admin_auth(worker):
     # Missing binding: fail-open, plain 401.
     response = asyncio.run(entry(worker, ADMIN_TOKEN=TOKEN).fetch(bad))
     assert response.status == 401
+
+
+def test_scheduled_runs_maintenance_with_env_db(worker, caplog):
+    """The cron handler reads DB from self.env and records a cron run."""
+    db = FakeD1()
+    worker._app = worker._settings = None
+    instance = entry(worker, DB=db, RETENTION_DAYS="30")
+    asyncio.run(instance.scheduled(SimpleNamespace(cron="17 */6 * * *")))
+    [run] = db.sql("SELECT trigger_kind, status FROM maintenance_runs")
+    assert run == {"trigger_kind": "cron", "status": "succeeded"}
+    assert "scheduled_maintenance cron=17 */6 * * * status=succeeded" in caplog.text
+
+
+def test_scheduled_never_raises(worker, caplog):
+    """Without D1 (or with extra runtime args) the handler only logs."""
+    worker._app = worker._settings = None
+    instance = entry(worker)
+    asyncio.run(instance.scheduled(SimpleNamespace(cron="x"), object(), object()))
+    assert "scheduled_maintenance_failed cron=x error=storage_unavailable" in (
+        caplog.text
+    )
+
+
+def test_worker_logs_chat_and_wires_feedback_limiter(worker):
+    """Chat rows land in env.DB; FEEDBACK_LIMITER is resolved per request."""
+    db, rag, limiter = FakeD1(), Binding(200, ANSWERED), Ratelimit(0)
+    env = {"RAG": rag, "DB": db, "FEEDBACK_LIMITER": limiter}
+    worker._app = None
+    chat = Incoming("/chat", {"question": "¿Qué es Renta Joven?"})
+    assert asyncio.run(entry(worker, **env).fetch(chat)) == (200, ANSWERED)
+    [row] = db.sql("SELECT status, signature FROM chat_interactions")
+    assert row == {"status": "answered", "signature": "joven renta"}
+    rating = Incoming("/feedback", {"interaction_id": "a" * 32, "rating": 1})
+    status, body = asyncio.run(entry(worker, **env).fetch(rating))
+    assert (status, body["error"]["code"]) == (429, "rate_limited")
+    assert limiter.calls == [{"key": "anonymous"}]
+
+
+def test_worker_rejects_large_feedback_before_the_bridge(worker):
+    """/feedback bodies above 1 KiB never reach asgi.fetch."""
+    worker._app = None
+    big = Incoming("/feedback", {}, headers={"content-length": "1025"})
+    response = asyncio.run(entry(worker).fetch(big))
+    assert response.status == 413
+    assert worker.sdk.calls == []
