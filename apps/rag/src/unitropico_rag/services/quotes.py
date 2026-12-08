@@ -20,13 +20,23 @@ position in the original text):
    escapes left by the PDF extraction, e.g. ``1\.``) are dropped.
 5. Markdown table pipes (``|``) count as whitespace; every whitespace run
    collapses to one space.
+6. **Layout furniture** of the OCR Markdown counts as whitespace (``furniture``):
+   HTML comments (``<!-- PageNumber="8" -->``, ``<!-- PageFooter=… -->``), HTML
+   tags (``<figure>``, ``</figure>``, ``<td>``, ``<sup>``…; only the tag, never
+   the text between tags) and whole lines that hold only a page marker
+   (``Página 8 de 20``) or only a number of at most six digits (page numbers
+   and stamps such as ``00137``). A quote may therefore run across a page break
+   of the chunk (``…de esta entidad. d. Estar matriculados…`` over ``Página 8
+   de 20 <figure></figure> 00137``). Every word of the quote must still appear,
+   in order and contiguous, in the chunk; only furniture may be skipped.
 
 Only the *quote* is then trimmed of leading/trailing whitespace, punctuation and
 ellipses (``"...requisitos del apoyo."`` → ``requisitos del apoyo``); an
 ellipsis in the middle still fails because the span must be contiguous.
 
 ``match_quote`` returns the **matching span of the chunk text** (whitespace
-collapsed, invisible characters removed), not the model's string: the citation
+collapsed, invisible characters and layout furniture removed), not the model's
+string: the citation
 quote is shown to students as evidence, and after lenient matching the model's
 spelling (accents, case, quote marks) may differ from the source. Returning the
 source span keeps the contract "quote is literal text of the cited chunk".
@@ -58,6 +68,13 @@ _INVISIBLE = frozenset("­​‌‍⁠﻿")
 # Markdown marks ignored when matching (kept in the returned source span).
 _IGNORED = _INVISIBLE | frozenset("*`\\")
 _SPACE_LIKE = frozenset("|")
+# OCR layout furniture treated as whitespace (rule 6 of the module docstring).
+_FURNITURE = re.compile(
+    r"<!--.*?(?:-->|\Z)"  # HTML comment (an unterminated one runs to the end)
+    r"|</?[A-Za-z][A-Za-z0-9]*(?:\s[^<>]*)?/?>"  # HTML tag, never its content
+    r"|^[ \t]*(?:p[áa]g(?:ina|\.)?[ \t]*\d+(?:[ \t]+de[ \t]+\d+)?|\d{1,6})[ \t]*$",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
 # Trimmed from the ends of the folded quote only.
 _EDGE = " .,;:!?¡¿\"'()[]{}-"
 
@@ -72,12 +89,27 @@ def _fold_char(char: str) -> str:
     ).translate(_REPLACE)
 
 
+def furniture(text: str) -> list[tuple[int, int]]:
+    """Return the ``(start, end)`` ranges of layout furniture in ``text``."""
+    return [match.span() for match in _FURNITURE.finditer(text) if match.group()]
+
+
+def _blank(text: str, ranges: list[tuple[int, int]]) -> str:
+    """Replace each range by spaces of the same length (indices are kept)."""
+    if not ranges:
+        return text
+    chars = list(text)
+    for start, end in ranges:
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
+
+
 def canonicalize(text: str) -> tuple[str, list[int]]:
     """Return the folded text and, per folded character, its source index."""
     out: list[str] = []
     origin: list[int] = []
     pending_space = False
-    for index, char in enumerate(text):
+    for index, char in enumerate(_blank(text, furniture(text))):
         for folded in _fold_char(char):
             if folded.isspace() or folded in _SPACE_LIKE:
                 pending_space = bool(out)
@@ -113,7 +145,7 @@ def match_quote(quote: str, text: str) -> str | None:
         return None
     start = origin[position]
     end = origin[position + len(needle) - 1] + 1
-    return _clean_span(text[start:end]) or None
+    return _clean_span(_blank(text, furniture(text))[start:end]) or None
 
 
 def quote_matches(quote: str, text: str) -> bool:

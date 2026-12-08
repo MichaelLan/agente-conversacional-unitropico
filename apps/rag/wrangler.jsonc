@@ -6,6 +6,9 @@
   // Internal service: reachable only through the API's service binding.
   "workers_dev": false,
   "preview_urls": false,
+  // Workers Logs: keeps answer_metrics / answer_citation_dropped / warnings for
+  // diagnosis (logs never carry questions, history or answers; README).
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
   "vars": {
     "GENERATION_MODEL": "openai/gpt-6-luna",
     // Reasoning effort for generation and rewrite: none | minimal | low | medium
@@ -20,7 +23,11 @@
     // Candidates retrieved before diversity (>= ANSWER_EVIDENCE_LIMIT, <= 20) and
     // max evidence chunks per document version (0 = no cap).
     "ANSWER_CANDIDATE_LIMIT": 16,
-    "ANSWER_MAX_CHUNKS_PER_VERSION": 4,
+    "ANSWER_MAX_CHUNKS_PER_VERSION": 6,
+    // Broad welfare questions ("becas", "qué apoyos hay"): one retrieval per
+    // program family (no LLM call), keeping this many top chunks of each in
+    // the evidence; 0 disables. Families: services/broad.py.
+    "ANSWER_BROAD_PER_FAMILY": 2,
     "GENERATION_MAX_INPUT_CHARS": 32000,
     // Retrieval question for follow-ups: none | concat | rewrite (rewrite adds
     // one LLM call per follow-up with the same GENERATION_MODEL and falls back

@@ -11,6 +11,7 @@ from test_retrieval_http import request
 
 from unitropico_rag.core.settings import Settings
 from unitropico_rag.main import build_app
+from unitropico_rag.services.broad import BROAD_FAMILY_QUERIES
 from unitropico_rag.services.prompt import DEFAULT_REFERRAL
 
 REFERRAL = DEFAULT_REFERRAL
@@ -90,9 +91,12 @@ def test_answered():
             "referral": None,
         },
     )
+    # Candidates min(20, 2 x ANSWER_EVIDENCE_LIMIT 8) x oversampling 3; a broad
+    # question also retrieves every program-family query (services/broad.py).
     assert retriever.calls == [
-        ("¿Qué apoyos hay?", 48)
-    ]  # candidates min(20, 2 x ANSWER_EVIDENCE_LIMIT 8) x oversampling 3
+        ("¿Qué apoyos hay?", 48),
+        *((question, 48) for question in BROAD_FAMILY_QUERIES),
+    ]
     body = json.loads(fetch.calls[0][1]["body"])
     assert body["model"] == "openai/gpt-6-luna"
     assert body["reasoning_effort"] == "low" and body["max_tokens"] == 2048

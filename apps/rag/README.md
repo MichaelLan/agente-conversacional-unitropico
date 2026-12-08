@@ -21,6 +21,15 @@ fusión RRF, diversidad de evidencia, citas limpias para mostrar y prompt
 revisado. Solo probado offline (tests con dobles); pendiente de desplegar y
 medir con el harness.
 
+**Segunda ronda (2026-12-07, re-auditoría de producción, 82,5 % buenas):**
+citas que cruzan saltos de página del OCR, log estructurado de citas
+descartadas y Workers Logs (`observability`), tope por versión 4 → 6,
+subconsultas por familia de programas para preguntas amplias, sinónimos de
+edad/ingreso, prompt que lista todos los programas y no afirma ausencias, y
+sin segunda pasada de reescritura para preguntas claramente ajenas. Solo
+probado offline (`tests/test_answer_quality_r2.py`, con extractos reales de
+chunks reproducidos desde la caché OCR).
+
 ## Contrato HTTP
 
 - `GET /health` → `200 {"status":"ok"}` (vida local, no readiness).
@@ -66,7 +75,7 @@ se valida contra el chunk. Los motivos de abstención significan:
 - `out_of_scope`: el modelo marcó la pregunta como ajena a Bienestar/al corpus (`status: "out_of_scope"` en la salida estructurada).
 - `model_abstained`: el modelo devolvió una abstención bien formada (pregunta de Bienestar sin información en las fuentes), **o** una respuesta con texto pero **sin citas** (no verificable; antes era `invalid_output`).
 - `invalid_output`: JSON inválido, claves duplicadas o extra, `answered` sin texto, abstención/`out_of_scope` con contenido.
-- `invalid_citation`: **ninguna** cita es válida. Las citas inválidas (`chunk_id` desconocido o repetido, `quote` no literal o demasiado corta) se **descartan** y la respuesta se devuelve con las restantes; solo si no queda ninguna se abstiene. `answer_metrics` registra `dropped_citations=<n>`.
+- `invalid_citation`: **ninguna** cita es válida. Las citas inválidas (`chunk_id` desconocido o repetido, `quote` no literal o demasiado corta) se **descartan** y la respuesta se devuelve con las restantes; solo si no queda ninguna se abstiene. `answer_metrics` registra `dropped_citations=<n>` y cada descarte se registra como `answer_citation_dropped {"chunk_id", "reason", "quote"}` (ver "Logging").
 - `stale_source`: el catálogo cambió durante la generación (despublicado, revisión, hash, páginas…).
 
 **Validación de quote** (`services/quotes.py`, `match_quote`): quote y chunk
@@ -74,14 +83,24 @@ se pliegan igual, carácter a carácter: NFKD + `casefold`, sin tildes (el OCR l
 pierde y el modelo las restaura; como en FTS5, `ñ` ≈ `n`), comillas tipográficas
 → rectas, guiones/rayas/menos → `-`, se eliminan guion blando, espacios de ancho
 cero, BOM y marcas Markdown `*` y `` ` ``, la barra `|` de tablas cuenta como
-espacio y los espacios se colapsan. A la quote se le recortan espacios,
+espacio y los espacios se colapsan. El **mobiliario de maquetación** del OCR
+también cuenta como espacio (`furniture`): comentarios HTML (`<!--
+PageNumber="8" -->`, `<!-- PageFooter=… -->`), etiquetas HTML (`<figure>`,
+`</figure>`, `<td>`, `<sup>`…; solo la etiqueta, nunca el texto que encierra)
+y líneas que solo contienen un marcador de página (`Página 8 de 20`) o un
+número de ≤ 6 dígitos (números de página, sellos como `00137`). Así una quote
+puede cruzar un salto de página dentro del chunk (Res. 00137 Art. 1.3.1: entre
+los criterios c y d hay `Página 8 de 20 <figure></figure> 00137`); todas sus
+palabras deben seguir apareciendo en orden y contiguas; solo se salta
+mobiliario (un número cambiado, un literal omitido o `...` en medio siguen
+fallando). A la quote se le recortan espacios,
 puntuación y puntos suspensivos (`…`/`...`) de los extremos. Debe quedar como
 **subcadena contigua** del chunk plegado con **al menos 12 caracteres no
 blancos** (así no pasan “de” o “2026”, y sí “30 de junio de 2026”). Sin
 similitud difusa: unos puntos suspensivos en medio, un dato cambiado o palabras
 omitidas no coinciden. Las barras invertidas (escapes Markdown de la extracción,
 `1\.`) se ignoran al plegar. La validación usa el **tramo del propio chunk** que
-coincide, no la grafía del modelo; la cita devuelta es ese tramo **limpio para
+coincide (sin el mobiliario), no la grafía del modelo; la cita devuelta es ese tramo **limpio para
 mostrar** (`display_quote`): sin escapes (`1\.` → `1.`), sin `**`/`` ` ``, sin
 filas separadoras de tablas y con las barras `|` de tabla convertidas en ` · `.
 El contrato solo exige `quote` como cadena no vacía.
@@ -97,8 +116,11 @@ fuente cabe, `503`.
 2026-12-07): solo evidencia dada, citar por `chunk_id` con quote literal, no
 inventar; "beca", "auxilio", "subsidio", "bono", "ayuda", "plata" se refieren a
 los apoyos de las fuentes ("cuánto pagan" = valor/monto); preguntas amplias
-("¿becas?", "¿qué apoyos hay?") → panorama breve de **cada** programa presente
-en la evidencia; ambiguas → respuesta por programa o una pregunta corta de
+("¿becas?", "¿qué apoyos hay?") → **todos** los programas presentes en la
+evidencia, una línea por programa; nunca afirmar que algo no existe o no aparece
+("no indican monto", "no hay otras becas") salvo que se pregunte y ninguna
+fuente lo trate, y entonces con prudencia ("según las fuentes disponibles…");
+quote de una frase contigua, sin unir trozos con "..."; ambiguas → respuesta por programa o una pregunta corta de
 aclaración al final (que solo nombra programas de las fuentes; el ejemplo del
 prompt es neutro, `<programa A>`); entre convocatorias/versiones del mismo documento, la más
 reciente salvo que la pregunta nombre otra; fuentes distintas en conflicto →
@@ -213,7 +235,10 @@ pregunta ─┬─ D1LexicalRetriever (FTS5 bm25, solo publicadas) ──┐
   registro…` → inscripción, postulación | preregistro, inscribirse,
   postularse, formulario; `requisitos/necesito/piden/condiciones` →
   requisitos | condiciones, criterios; `cuándo/fecha/plazo` → fechas,
-  cronograma | plazo(s). Máximo 6 `primary` y 12 `backfill`; son literales
+  cronograma | plazo(s); `edad/edades` → años | rango, jóvenes, cumplidos
+  (el corpus dice "entre 14 y 28 años", nunca "edad"; in-024);
+  `entrar/ingresar/acceder/vincularme…` → ingreso, requisitos | criterios,
+  inscripción ("criterios de ingreso"). Máximo 6 `primary` y 12 `backfill`; son literales
   fijos, nunca texto del usuario. Como FTS5 no pondera términos, si el
   `backfill` añade algo se lanzan **dos** consultas en paralelo (principal y
   ampliada) y los aciertos solo-ampliada **rellenan** detrás
@@ -254,9 +279,29 @@ pregunta ─┬─ D1LexicalRetriever (FTS5 bm25, solo publicadas) ──┐
   nombra (periodo `2025-2` o año) y, si no, la más reciente (no vencida según
   `effective_until`, periodo del título, `effective_from`, año del título); las
   otras versiones solo **rellenan** huecos al final. Además, como máximo
-  `ANSWER_MAX_CHUNKS_PER_VERSION` (4) chunks por versión, salvo que no quede
-  nada más. Así una sola convocatoria no ocupa los 8 huecos y las preguntas
-  amplias ven también Renta Joven o Fomento.
+  `ANSWER_MAX_CHUNKS_PER_VERSION` (6) chunks por versión, salvo que no quede
+  nada más. Con 4, una pregunta sobre una sola convocatoria (blk-001
+  requisitos 2026-1, m2a cronograma) perdía el Art. 5 o el cronograma; se
+  eligió subir a 6 en vez de eximir del tope a la versión preferida porque el
+  conjunto "preferido" incluye **todo** documento sin versión competidora, así
+  que eximirlo equivale a quitar el tope. 6 de 8 deja 2 huecos a otros
+  documentos; la representación de las preguntas amplias la garantizan las
+  subconsultas por familia (abajo).
+- **Preguntas amplias** (`services/broad.py`, `ANSWER_BROAD_PER_FAMILY`,
+  defecto 2): sin historial, ≤ 3 palabras de contenido, al menos una palabra
+  genérica de bienestar (beca, apoyo, auxilio, ayuda, beneficio, subsidio,
+  estímulo, incentivo) y el resto genéricas (estudiantes, universidad,
+  programas, tipos…): "becas", "¿qué apoyos hay?", "q apoyos ay para los
+  estudiantes". "cuanto es el auxilio de alimentacion" o "requisitos renta
+  joven" no lo son. Se recupera a la vez la pregunta y una subconsulta fija por
+  familia de programas del catálogo (`BROAD_FAMILY_QUERIES`: apoyo de
+  alimentación de Bien-Estar Contigo, Renta Joven y la línea de fomento
+  socioeconómico de la Política de Bienestar: descuentos de matrícula y
+  estímulos; hay que ampliarla si se publica otra familia) y se fusionan con
+  `merge_with_representation`: en las primeras `ANSWER_BROAD_PER_FAMILY`
+  rondas cada lista aporta su mejor chunk aún no tomado y el resto sigue en
+  orden RRF (`followup_used=broad`). Sustituye a la reescritura de preguntas
+  cortas (sin llamada al LLM); coste: 3 embeddings + 3 recuperaciones más.
 - Interfaces async simples y sin FastAPI (`search(question, limit) →
   [RankedChunk]`, `embed(texts) → vectores`, `load(ids)`), envueltas como
   `BaseRetriever`/`Embeddings` de LangChain (ver arriba). `VectorRetriever`
@@ -296,6 +341,16 @@ RRF (`fuse_results`, k=60). Se dispara en dos casos:
   el resultado es débil: sin evidencia, **ningún acierto léxico** (FTS5,
   `RetrievalResult.lexical_hits == 0`) o menos de ese número de candidatos
   (`followup_used=expand_weak`). Una recuperación sana no paga reescritura.
+  **Excepción** (`_off_topic`): si no hubo ningún acierto léxico (o ninguna
+  evidencia) **y** la pregunta no tiene vocabulario de bienestar
+  (`domain/text.py`, `has_welfare_vocabulary`: prefijos como beca/veca, apoy,
+  aliment, matricul, inscri/incri, renta, joven…), no se reescribe
+  (`answer_expand_skipped reason=off_topic`): una receta o una tarea no entran
+  al corpus reescritas y la segunda pasada solo retrasaba el `out_of_scope`.
+  oos-005 ("apoyo de transporte del programa Bien-Estar Contigo", 11 s) **no**
+  pasaba por aquí: tiene aciertos léxicos (apoyo, bien, estar, contigo,
+  transporte) y ≥ 4 candidatos, así que su latencia es de generación, no de
+  reescritura.
 
 Si la reescritura falla, devuelve lo mismo, su recuperación no está
 disponible o no termina a tiempo, se usa solo la recuperación original
@@ -406,7 +461,8 @@ campo, nunca con valores.
 | `AI_GATEWAY_TIMEOUT_SECONDS` | var | `20` |
 | `ANSWER_EVIDENCE_LIMIT` | var | `8` (1..20) |
 | `ANSWER_CANDIDATE_LIMIT` | var | vacío = `min(20, 2 × ANSWER_EVIDENCE_LIMIT)`; `wrangler.jsonc`: `16` (≥ `ANSWER_EVIDENCE_LIMIT`, ≤ 20) |
-| `ANSWER_MAX_CHUNKS_PER_VERSION` | var | `4` (0 = sin tope) |
+| `ANSWER_MAX_CHUNKS_PER_VERSION` | var | `6` (0 = sin tope) |
+| `ANSWER_BROAD_PER_FAMILY` | var | `2` (0..`ANSWER_EVIDENCE_LIMIT`, 0 = desactivado; subconsultas por familia en preguntas amplias) |
 | `RAG_LOG_LEVEL` | var | `WARNING` |
 | `RETRIEVAL_MODE` | var | `hybrid` (`lexical`, `semantic`) |
 | `RETRIEVAL_RRF_K` | var | `60` |
@@ -424,7 +480,7 @@ campo, nunca con valores.
 | `VECTORIZE` | binding Vectorize | ausente ⇒ ver `RETRIEVAL_MODE` |
 
 `wrangler.jsonc` declara `workers_dev: false`, `preview_urls: false`, las vars
-de modelo/modo, recuperación (`ANSWER_EVIDENCE_LIMIT=8`, `ANSWER_CANDIDATE_LIMIT=16`, `ANSWER_MAX_CHUNKS_PER_VERSION=4`, `GENERATION_MAX_INPUT_CHARS=32000`, `GENERATION_REASONING_EFFORT=low`, `FOLLOWUP_STRATEGY=rewrite`, `FOLLOWUP_REWRITE_MAX_TOKENS=512`, `REWRITE_SHORT_MAX_WORDS=3`, `REWRITE_WEAK_MIN_CANDIDATES=4`), `d1_databases` (`DB`, `database_name: unitropico`,
+de modelo/modo, recuperación (`ANSWER_EVIDENCE_LIMIT=8`, `ANSWER_CANDIDATE_LIMIT=16`, `ANSWER_MAX_CHUNKS_PER_VERSION=6`, `ANSWER_BROAD_PER_FAMILY=2`, `GENERATION_MAX_INPUT_CHARS=32000`, `GENERATION_REASONING_EFFORT=low`, `FOLLOWUP_STRATEGY=rewrite`, `FOLLOWUP_REWRITE_MAX_TOKENS=512`, `REWRITE_SHORT_MAX_WORDS=3`, `REWRITE_WEAK_MIN_CANDIDATES=4`), `d1_databases` (`DB`, `database_name: unitropico`,
 `database_id` **placeholder de ceros** a sustituir al crear la base,
 `migrations_dir: ../../infra/d1/migrations`) y `vectorize` (`VECTORIZE`,
 `index_name: unitropico-chunks-1536`, índice aún no creado). La misma clave
@@ -441,9 +497,27 @@ sea 200 se rechaza.
 `configure_logger` (llamado en la composición) añade un `StreamHandler` a stderr
 con el nivel de `RAG_LOG_LEVEL`. Se registran fase, código y tipo de excepción
 (`retrieval_failed phase=catalog error=RuntimeError`, `generation_failed
-code=timeout`, `answer_abstained reason=...`). Nunca pregunta, historial, texto
-de evidencia, payloads del proveedor ni secretos. La composición desactiva las
+code=timeout`, `answer_abstained reason=...`). Nunca pregunta, historial,
+respuesta, payloads del proveedor ni secretos. La composición desactiva las
 trazas de LangSmith (ver "Trampas de Workers").
+
+**Única excepción con texto del corpus:** cada cita descartada emite en
+**WARNING** (visible con el nivel por defecto) una línea JSON para diagnosticar
+`invalid_citation` en producción:
+
+```
+answer_citation_dropped {"chunk_id": "97be…:0010:9897…", "reason": "quote_not_literal", "quote": "…"}
+```
+
+`reason` ∈ `unknown_chunk` (id que no está entre las fuentes, p. ej. mal
+copiado), `duplicate_chunk`, `quote_not_literal` (no es literal o tiene < 12
+caracteres visibles). `chunk_id` se corta a 100 caracteres y `quote` (la copia
+del modelo de un fragmento del corpus) a 200; el JSON impide falsear líneas con
+saltos. Nunca se registra la pregunta ni la respuesta.
+
+**Workers Logs:** `wrangler.jsonc` activa `"observability": {"enabled": true,
+"head_sampling_rate": 1}`, como la API, para conservar y consultar en el
+dashboard `answer_metrics`, `answer_citation_dropped` y los avisos.
 
 Métricas para la evaluación: cada `/answer` configurado emite en **INFO**
 (`RAG_LOG_LEVEL=INFO`):
@@ -478,14 +552,16 @@ resultado).
   `create_app` solo enlaza rutas.
 - `core/`: `settings.py` (validación) y `logger.py` (única dependencia transversal).
 - `domain/`: evidencia (`is_admissible`, `to_evidence`), respuesta
-  (`AnswerDiagnostics`), generación, `text.py` (plegado, stopwords y palabras
-  de contenido compartidas por `infra` y `services`).
+  (`AnswerDiagnostics`), generación, `text.py` (plegado, stopwords, palabras
+  de contenido y `has_welfare_vocabulary`, compartidos por `infra` y `services`).
 - `services/`: `RetrievalService`, `AnswerService` (depende del Protocol
   `EvidenceRetrieval`; cadena LCEL), `fusion.py` (`HybridRetriever`, RRF con
   `FusedCandidate`), `retriever.py` (`ChunkRetriever`), `chat_model.py`
   (`GeneratorChatModel`), `prompt.py` (`ChatPromptTemplate`), `quotes.py`
-  (`match_quote`, `display_quote`), `small_talk.py` (`is_small_talk`),
-  `diversity.py` (`diversify`).
+  (`match_quote`, `display_quote`, `furniture`), `small_talk.py`
+  (`is_small_talk`), `diversity.py` (`diversify`), `broad.py`
+  (`is_broad_welfare_question`, `BROAD_FAMILY_QUERIES`,
+  `merge_with_representation`).
 - `infra/`: `gateway.py` (`GatewayClient`), `embeddings.py`
   (`GatewayEmbedder`), `d1.py` (puerto `D1Database`, `D1LexicalRetriever`,
   `D1EvidenceCatalog`), `vectorize.py` (puerto `VectorIndex`, `VectorizeIndex`,
@@ -592,6 +668,16 @@ módulos, 21 817 KiB sin comprimir (64 MiB de límite), 5 229 KiB gzip. `python_
   (`REWRITE_SHORT_MAX_WORDS`, `REWRITE_WEAK_MIN_CANDIDATES`), la diversidad por versión y los prefijos FTS5
   en D1 remoto; coste/latencia extra de la reescritura en la mayoría de
   preguntas; `GENERATION_REASONING_EFFORT=medium` sin evaluar.
+- Segunda ronda: la causa exacta de los `invalid_citation` de s08 y n4 **no está
+  confirmada**: en los chunks reproducidos no hay `<td>`/`<th>` (las tablas son
+  Markdown) y el chunk de n4 (Acuerdo 044, línea de fomento) no tiene
+  mobiliario donde el modelo citaría; el de s08 (Art. 1.3.1) sí tiene un salto
+  de página entre los criterios c y d. Los chunks de D1 remoto pueden diferir
+  de la reproducción local (correcciones/overrides). `answer_citation_dropped`
+  debe revelar la causa real (id mal copiado, quote unida con "...", texto
+  corregido por el modelo…). Tampoco se midió en producción el efecto de las
+  subconsultas por familia, del tope 6 ni de los sinónimos de edad (el canal
+  vectorial con embeddings contextuales no se pudo consultar offline).
 
 - `WorkersFetch` sobre `workers.fetch` real hacia el gateway (en workerd solo
   se verificó `self.env`, D1 local y las rutas sin generación).

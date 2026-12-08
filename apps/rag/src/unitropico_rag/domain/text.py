@@ -85,3 +85,23 @@ def count_content_words(
 ) -> int:
     """Count the content terms of ``text`` (a period counts as one word)."""
     return len(query_terms(text, stopwords=stopwords)[0])
+
+
+# Folded word prefixes of the welfare domain (corpus and student vocabulary,
+# including frequent misspellings such as "veca" or "incripcion"). Used only
+# as a cheap "could this be about Bienestar?" signal, never for retrieval.
+WELFARE_PREFIXES = (
+    "beca", "veca", "apoy", "auxili", "ayud", "benefic", "subsid", "estimul",
+    "incentiv", "bienestar", "fomento", "convocat", "renta", "joven", "juvent",
+    "aliment", "comida", "almuerz", "refriger", "mercad", "bono", "transport",
+    "alojamient", "matricul", "descuent", "exonera", "inscri", "incri",
+    "postul", "requisit", "sisben", "unitropic", "universi", "estudiant",
+    "pregrad", "semestr", "credito", "promedi", "pag", "plata", "diner",
+    "monto", "valor", "cronogram", "plazo", "reclam", "permanenc", "deserc",
+    "vulnerab", "prosperidad", "transferenc", "giro",
+)  # fmt: skip
+
+
+def has_welfare_vocabulary(text: str) -> bool:
+    """Whether any folded token of ``text`` starts with a welfare prefix."""
+    return any(token.startswith(WELFARE_PREFIXES) for token in query_terms(text)[1])

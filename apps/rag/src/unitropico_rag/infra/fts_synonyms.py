@@ -58,6 +58,14 @@ _REQUIREMENTS = Expansion(
     primary=("requisitos",), backfill=("condiciones", "criterios")
 )
 _DATES = Expansion(primary=("fechas", "cronograma"), backfill=("plazo", "plazos"))
+# "¿Qué edad hay que tener…?": the corpus states ages as "entre 14 y 28 años"
+# (Res. 00137 Art. 1.3.1) and never says "edad" there.
+_AGE = Expansion(primary=("años",), backfill=("rango", "jóvenes", "cumplidos"))
+# "para entrar a Renta Joven": the corpus says "criterios de ingreso" and
+# "requisitos".
+_ENTRY = Expansion(
+    primary=("ingreso", "requisitos"), backfill=("criterios", "inscripción")
+)
 
 # Folded trigger -> expansion (natural spelling; matching is accent-insensitive).
 WELFARE_SYNONYMS: Mapping[str, Expansion] = {
@@ -99,6 +107,14 @@ WELFARE_SYNONYMS: Mapping[str, Expansion] = {
         _REQUIREMENTS,
     ),
     **_group(("cuando", "fecha", "fechas", "plazo", "plazos"), _DATES),
+    **_group(("edad", "edades"), _AGE),
+    **_group(
+        (
+            "entrar", "entro", "ingresar", "ingreso", "acceder", "acceso",
+            "pertenecer", "vincularme", "vincularse",
+        ),
+        _ENTRY,
+    ),
 }  # fmt: skip
 
 # Bounds on top of the main query's ``max_terms`` content terms.

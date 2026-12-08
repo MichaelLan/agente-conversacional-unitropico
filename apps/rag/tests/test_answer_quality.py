@@ -36,6 +36,7 @@ from unitropico_rag.domain.answer import AnswerDiagnostics, AnswerQuery
 from unitropico_rag.domain.evidence import Evidence, RetrievalQuery, RetrievalResult
 from unitropico_rag.main import Bindings, build_app
 from unitropico_rag.services.answer import fuse_results
+from unitropico_rag.services.broad import BROAD_FAMILY_QUERIES
 from unitropico_rag.services.diversity import (
     diversify,
     family_key,
@@ -617,7 +618,7 @@ def test_quality_settings_defaults_and_env_names():
     deployed = Settings.from_mapping(wrangler_vars())
     assert deployed.rewrite_short_max_words == 3
     assert deployed.rewrite_weak_min_candidates == 4
-    assert defaults.max_chunks_per_version == 4
+    assert defaults.max_chunks_per_version == 6
     assert defaults.candidate_limit is None and defaults.retrieval_candidates == 16
     assert defaults.reasoning_effort == "low"
     custom = Settings.from_mapping(
@@ -655,8 +656,9 @@ def test_quality_settings_defaults_and_env_names():
 
 
 def test_composition_with_wrangler_vars_expands_short_standalone_question():
-    """Deployed vars: 'becas?' is rewritten (512-token cap) and both retrieved."""
-    transport = RewriteTransport({"question": "¿Qué apoyos socioeconómicos hay?"})
+    """Deployed vars: 'subsidio comida?' is rewritten (512 tokens), both retrieved."""
+    rewritten = "¿Cuál es el apoyo socioeconómico de alimentación?"
+    transport = RewriteTransport({"question": rewritten})
     settings = Settings.from_mapping(wrangler_vars()).model_copy(
         update={"ai_gateway_api_key": SecretStr("fake-key")}
     )
@@ -666,7 +668,7 @@ def test_composition_with_wrangler_vars_expands_short_standalone_question():
         fetch=transport,
         bindings=Bindings(seeded(), Vectorize(["chunk-beca"])),
     )
-    status, headers, body = asgi(app, {"question": "becas?"})
+    status, headers, body = asgi(app, {"question": "subsidio comida?"})
     assert status == 200 and body["status"] == "answered"
     urls = transport.urls()
     assert sorted(urls) == ["completions", "completions", "embeddings", "embeddings"]
@@ -680,11 +682,29 @@ def test_composition_with_wrangler_vars_expands_short_standalone_question():
     )
     assert rewrite["max_tokens"] == 512
     inputs = sorted(b["input"][0] for _, b in transport.calls if "input" in b)
-    assert inputs == ["becas?", "¿Qué apoyos socioeconómicos hay?"]
-    assert (
-        unquote(headers["x-retrieval-question"]) == "¿Qué apoyos socioeconómicos hay?"
-    )
+    assert inputs == sorted(["subsidio comida?", rewritten])
+    assert unquote(headers["x-retrieval-question"]) == rewritten
     assert "rewrite;dur=" in headers["server-timing"]
+
+
+def test_composition_with_wrangler_vars_broad_question_uses_families():
+    """Deployed vars: 'becas?' retrieves each family query, with no rewrite call."""
+    transport = RewriteTransport({"question": "no se usa"})
+    settings = Settings.from_mapping(wrangler_vars()).model_copy(
+        update={"ai_gateway_api_key": SecretStr("fake-key")}
+    )
+    assert settings.broad_per_family == 2
+    app = build_app(
+        settings,
+        fetch=transport,
+        bindings=Bindings(seeded(), Vectorize(["chunk-beca"])),
+    )
+    status, headers, body = asgi(app, {"question": "becas?"})
+    assert status == 200 and body["status"] == "answered"
+    assert sorted(transport.urls()) == ["completions"] + ["embeddings"] * 4
+    inputs = sorted(b["input"][0] for _, b in transport.calls if "input" in b)
+    assert inputs == sorted(["becas?", *BROAD_FAMILY_QUERIES])
+    assert "x-retrieval-question" not in headers
 
 
 # --- review fixes: small talk in conversations ---------------------------------

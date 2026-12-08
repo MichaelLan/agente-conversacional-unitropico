@@ -214,6 +214,7 @@ def build_app(
         rewrite_weak_min_candidates=settings.rewrite_weak_min_candidates,
         candidate_limit=settings.retrieval_candidates,
         max_per_version=settings.max_chunks_per_version or None,
+        broad_per_family=settings.broad_per_family,
     )
     return create_app(retrieval_service=retrieval, answer_service=answer)
 

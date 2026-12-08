@@ -141,8 +141,14 @@ def test_system_prompt_rules():
         "No uses conocimiento externo.",
         # Student vocabulary maps to the corpus "apoyos".
         '"beca", "auxilio", "subsidio", "bono"',
-        # Broad questions: overview of every program in the evidence.
-        "panorama breve de cada programa",
+        # Broad questions: one line for every program in the evidence.
+        "enumera todos los programas",
+        "una línea por programa",
+        # Never claim absence from fragments.
+        "Nunca afirmes que algo",
+        "según las fuentes",
+        # Quotes: one contiguous span, no "..." joins.
+        'no unas trozos separados con "..."',
         # Ambiguous questions: per program or a short clarifying question.
         "pregunta corta",
         "de aclaración",
@@ -382,7 +388,16 @@ def test_partial_citations_keep_answer(citations, kept, dropped, caplog):
     assert result.status == "answered" and result.answer == "Respuesta"
     assert [citation.chunk_id for citation in result.citations] == kept
     assert f"dropped_citations={dropped}" in caplog.text
-    assert "inventada" not in caplog.text and "prueba" not in caplog.text
+    # Each dropped citation is logged as JSON (chunk id, reason, quote); the
+    # question and the answer never are.
+    records = [
+        json.loads(r.getMessage().split(" ", 1)[1])
+        for r in caplog.records
+        if r.getMessage().startswith("answer_citation_dropped ")
+    ]
+    assert len(records) == dropped
+    assert all(set(r) == {"chunk_id", "reason", "quote"} for r in records)
+    assert "pregunta" not in caplog.text and "Respuesta" not in caplog.text
 
 
 CHANGES = [

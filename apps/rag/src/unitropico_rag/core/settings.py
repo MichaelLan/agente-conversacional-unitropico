@@ -38,6 +38,7 @@ ENV_NAMES: dict[str, str] = {
     "rewrite_weak_min_candidates": "REWRITE_WEAK_MIN_CANDIDATES",
     "candidate_limit": "ANSWER_CANDIDATE_LIMIT",
     "max_chunks_per_version": "ANSWER_MAX_CHUNKS_PER_VERSION",
+    "broad_per_family": "ANSWER_BROAD_PER_FAMILY",
 }
 
 RetrievalMode = Literal["hybrid", "lexical", "semantic"]
@@ -88,8 +89,14 @@ class Settings(BaseModel):
     rewrite_weak_min_candidates: int = Field(default=4, ge=0, le=20)
     # Candidates retrieved before diversity; None = min(20, 2 x evidence_limit).
     candidate_limit: int | None = Field(default=None, ge=1, le=20)
-    # Evidence chunks per document version; 0 disables the cap.
-    max_chunks_per_version: int = Field(default=4, ge=0, le=20)
+    # Evidence chunks per document version; 0 disables the cap. 6 of the 8
+    # evidence slots: a question about one convocatoria keeps its requisitos and
+    # cronograma while 2 slots stay for other documents.
+    max_chunks_per_version: int = Field(default=6, ge=0, le=20)
+    # Broad welfare questions ("becas", "¿qué apoyos hay?"): retrieve one
+    # sub-query per program family and keep this many top chunks of each near
+    # the top of the evidence; 0 disables (<= evidence_limit).
+    broad_per_family: int = Field(default=2, ge=0, le=20)
 
     @model_validator(mode="after")
     def _candidate_pool(self) -> Settings:
@@ -100,6 +107,8 @@ class Settings(BaseModel):
             raise ValueError("candidate_limit must be >= evidence_limit")
         if self.rewrite_weak_min_candidates > self.retrieval_candidates:
             raise ValueError("rewrite_weak_min_candidates exceeds the pool")
+        if self.broad_per_family > self.evidence_limit:
+            raise ValueError("broad_per_family exceeds evidence_limit")
         return self
 
     @property

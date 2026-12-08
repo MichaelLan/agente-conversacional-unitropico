@@ -35,7 +35,16 @@ from unitropico_rag.domain.generation import (
     TextGenerator,
     TokenUsage,
 )
-from unitropico_rag.domain.text import count_content_words, fold
+from unitropico_rag.domain.text import (
+    count_content_words,
+    fold,
+    has_welfare_vocabulary,
+)
+from unitropico_rag.services.broad import (
+    BROAD_FAMILY_QUERIES,
+    is_broad_welfare_question,
+    merge_with_representation,
+)
 from unitropico_rag.services.chat_model import GeneratorChatModel, message_usage
 from unitropico_rag.services.diversity import diversify
 from unitropico_rag.services.fusion import reciprocal_rank_fusion
@@ -229,6 +238,31 @@ def concat_question(query: AnswerQuery) -> str | None:
     return f"{prefix} {query.question}"
 
 
+# Bounds of the dropped-citation log fields (model output, never user text).
+DROPPED_QUOTE_LOG_CHARS = 200
+DROPPED_CHUNK_ID_LOG_CHARS = 100
+
+
+def log_dropped_citation(chunk_id: str, reason: str, quote: str) -> None:
+    """Log one dropped citation as a JSON object (WARNING) for diagnosis.
+
+    Fields: ``chunk_id`` (as the model wrote it, cut to 100 chars), ``reason``
+    (``unknown_chunk``, ``duplicate_chunk`` or ``quote_not_literal``) and the
+    rejected ``quote`` cut to ``DROPPED_QUOTE_LOG_CHARS``. The quote is the
+    model's copy of corpus text; the question, history and answer are never
+    logged. JSON encoding keeps newlines or quotes in model output from
+    forging log lines.
+    """
+    payload = {
+        "chunk_id": str(chunk_id)[:DROPPED_CHUNK_ID_LOG_CHARS],
+        "reason": reason,
+        "quote": str(quote)[:DROPPED_QUOTE_LOG_CHARS],
+    }
+    logger.warning(
+        "answer_citation_dropped %s", json.dumps(payload, ensure_ascii=False)
+    )
+
+
 class _InvalidRewrite(ValueError):
     """The rewrite model returned something that is not a usable question."""
 
@@ -246,7 +280,10 @@ class AnswerService:
     Only ``ainvoke`` is used (no threads in Workers). Literal quotes and the
     fixed prompt do not guarantee semantic grounding or prompt-injection
     resistance. No retries occur. Logs never include questions, history,
-    evidence text or provider payloads; ``answer_metrics`` (INFO) records only
+    answers or provider payloads; the only corpus-derived text logged is the
+    rejected quote of a dropped citation (``answer_citation_dropped``, WARNING,
+    at most 200 chars, see ``log_dropped_citation``). ``answer_metrics`` (INFO)
+    records only
     status, reason, phase latencies, source count, token counts, the follow-up
     strategy/fallback, the relevance-gate outcome and the number of dropped
     (invalid or duplicate) citations.
@@ -274,7 +311,15 @@ class AnswerService:
 
     Both paths must finish the rewrite and the extra retrieval within
     ``expansion_deadline`` seconds of the request start; a failed, identical,
-    late or unretrievable rewrite keeps the original retrieval.
+    late or unretrievable rewrite keeps the original retrieval. The weak path
+    is skipped when the original retrieval has no lexical hit and the question
+    has no welfare vocabulary (``_off_topic``).
+
+    Broad standalone questions (``broad_per_family`` > 0 and
+    ``is_broad_welfare_question``: "becas", "¿qué apoyos hay?") skip the
+    rewrite: the question and every ``broad_queries`` family query are
+    retrieved concurrently and merged with ``merge_with_representation``
+    (``followup_used=broad``), so each program family holds evidence slots.
 
     ``small_talk`` (a predicate; None disables) answers greetings, thanks,
     goodbyes and "quién eres" with the ``small_talk`` abstention before any
@@ -315,6 +360,8 @@ class AnswerService:
         conversation_small_talk: Callable[[str], bool]
         | None = is_conversation_small_talk,
         expansion_deadline: float = EXPANSION_DEADLINE_SECONDS,
+        broad_per_family: int = 0,
+        broad_queries: Sequence[str] = BROAD_FAMILY_QUERIES,
     ) -> None:
         """Receive explicit ports and limits; absent ports never produce answers."""
         if (
@@ -365,6 +412,10 @@ class AnswerService:
             or not 0
             <= rewrite_weak_min_candidates
             <= (candidate_limit or evidence_limit)
+            or type(broad_per_family) is not int
+            or not 0 <= broad_per_family <= evidence_limit
+            or not all(isinstance(q, str) and q.strip() for q in broad_queries)
+            or any(len(q) > MAX_RETRIEVAL_CHARS for q in broad_queries)
         ):
             raise ValueError("invalid answer service configuration")
         if generator is not None and not isinstance(generator, BaseChatModel):
@@ -381,6 +432,8 @@ class AnswerService:
         self._weak_min = rewrite_weak_min_candidates
         self._conversation_small_talk = conversation_small_talk
         self._expansion_deadline = expansion_deadline
+        self._broad_per_family = broad_per_family
+        self._broad_queries = tuple(broad_queries)
         self._rewrite_chain: Runnable[dict[str, Any], str] | None = None
         if rewriter is not None and followup_strategy == "rewrite":
             if not isinstance(rewriter, BaseChatModel):
@@ -483,6 +536,29 @@ class AnswerService:
             and count_content_words(query.question) <= self._short_words
         )
 
+    def _broad(self, query: AnswerQuery) -> bool:
+        """Whether a standalone question asks generically for the supports."""
+        return (
+            not query.history
+            and self._broad_per_family > 0
+            and bool(self._broad_queries)
+            and is_broad_welfare_question(query.question)
+        )
+
+    @staticmethod
+    def _off_topic(result: RetrievalResult, question: str) -> bool:
+        """Whether a weak retrieval looks off-topic: skip the rewrite pass.
+
+        Cheap heuristic: no lexical (FTS5) hit, or no evidence at all, and no
+        welfare vocabulary in the question (``has_welfare_vocabulary``). A
+        rewrite cannot bring such a question (a recipe, homework) into the
+        corpus, so the extra LLM call and retrieval only add latency before the
+        model answers ``out_of_scope``. Unknown lexical hits (no lexical
+        channel) never count as off-topic.
+        """
+        no_hits = result.status != "evidence_found" or result.lexical_hits == 0
+        return no_hits and not has_welfare_vocabulary(question)
+
     def _is_weak(self, result: RetrievalResult) -> bool:
         """Whether available retrieval is weak enough to try a rewrite."""
         if result.status == "unavailable":
@@ -549,11 +625,43 @@ class AnswerService:
         original = await self._retrieve(query.question)
         if not self._is_weak(original):
             return original
+        if self._off_topic(original, query.question):
+            logger.info("answer_expand_skipped reason=off_topic")
+            return original
         extra = await self._extra_retrieval(query, trace, "expand_weak")
         if extra is None:
             return original
         trace.fused = True
         return fuse_results(original, extra)
+
+    async def _broad_retrieval(
+        self, query: AnswerQuery, trace: _Trace
+    ) -> RetrievalResult:
+        """Retrieve the question and each program-family query; merge fairly.
+
+        All retrievals run concurrently (no LLM call). The merged list keeps
+        the top ``broad_per_family`` items of every list near the top
+        (``merge_with_representation``). A failed family query is ignored.
+        """
+        trace.retrieval_started = trace.started
+        results = await asyncio.gather(
+            self._retrieve(query.question),
+            *(self._retrieve(question) for question in self._broad_queries),
+        )
+        original = results[0]
+        found = [r for r in results if r.status == "evidence_found" and r.evidence]
+        if original.status == "unavailable" or not found:
+            return original
+        trace.fused = True
+        trace.followup_used = "broad"
+        scores = [r.relevance for r in found if r.relevance is not None]
+        return RetrievalResult(
+            "evidence_found",
+            merge_with_representation(
+                [r.evidence for r in found], per_list=self._broad_per_family
+            ),
+            max(scores) if scores else None,
+        )
 
     async def _rewrite(self, query: AnswerQuery, trace: _Trace) -> str:
         """Run the rewrite chain within ``rewrite_timeout`` seconds."""
@@ -664,10 +772,16 @@ class AnswerService:
         for reference in state["candidate"].citations:
             chunk = by_id.get(reference.chunk_id)
             quote = None
-            if chunk is not None and not any(item is chunk for item, _ in cited):
+            if chunk is None:
+                reason = "unknown_chunk"
+            elif any(item is chunk for item, _ in cited):
+                reason = "duplicate_chunk"
+            else:
+                reason = "quote_not_literal"
                 quote = match_quote(reference.quote, chunk.text)
             if quote is None:
                 dropped += 1
+                log_dropped_citation(reference.chunk_id, reason, reference.quote)
                 continue
             cited.append((chunk, quote))  # type: ignore[arg-type]
         trace = state.get("trace")
@@ -748,7 +862,9 @@ class AnswerService:
     async def _answer(self, query: AnswerQuery, trace: _Trace) -> AnswerResult:
         """Run retrieval, then the generation/validation chain."""
         trace.deadline = asyncio.get_running_loop().time() + self._expansion_deadline
-        if self._expands(query):
+        if self._broad(query):
+            retrieval = await self._broad_retrieval(query, trace)
+        elif self._expands(query):
             retrieval = await self._expanded_retrieval(query, trace)
         elif self._weak_min > 0 and self._standalone_rewrite(query):
             retrieval = await self._weak_retrieval(query, trace)
