@@ -149,16 +149,21 @@ class SchemaTestCase(unittest.TestCase):
 
 
 class MigrationTests(SchemaTestCase):
-    def test_single_migration_in_wrangler_naming(self) -> None:
-        self.assertEqual([path.name for path in MIGRATIONS], ["0001_initial.sql"])
+    def test_migrations_in_wrangler_naming(self) -> None:
+        self.assertEqual(
+            [path.name for path in MIGRATIONS],
+            ["0001_initial.sql", "0002_usage_analytics.sql"],
+        )
 
     def test_migration_has_no_explicit_transactions(self) -> None:
-        code = "\n".join(
-            line.split("--", 1)[0]
-            for line in MIGRATIONS[0].read_text(encoding="utf-8").splitlines()
-        )
         pattern = r"\b(BEGIN\s+(DEFERRED|IMMEDIATE|EXCLUSIVE|TRANSACTION)|COMMIT|ROLLBACK|END\s+TRANSACTION)\b"
-        self.assertIsNone(re.search(pattern, code, re.IGNORECASE))
+        for migration in MIGRATIONS:
+            code = "\n".join(
+                line.split("--", 1)[0]
+                for line in migration.read_text(encoding="utf-8").splitlines()
+            )
+            with self.subTest(migration=migration.name):
+                self.assertIsNone(re.search(pattern, code, re.IGNORECASE))
 
     def test_tokenizer_declared(self) -> None:
         sql = self.db.execute(

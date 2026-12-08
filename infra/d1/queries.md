@@ -172,3 +172,15 @@ Comprobación local reproducible (no requiere login; usa una configuración temp
 npx wrangler d1 migrations apply DB --local --persist-to <dir>
 npx wrangler d1 execute DB --local --persist-to <dir> --command "SELECT sql FROM sqlite_master WHERE name = 'chunks_fts'"
 ```
+
+## 6. Registro de uso, FAQ y retención (migración 0002)
+
+Solo las usa `apps/api` (`infra/d1_interactions.py`, `d1_faq.py`, `d1_analytics.py`, `d1_sources.py`); un test de la API comprueba que el SQL del adaptador es idéntico al de `queries.sql`.
+
+- `insert_interaction` (22 parámetros) y `upsert_feedback` (última escritura gana) se ejecutan tras la respuesta o en `POST /feedback`. La API depura PII y calcula `signature` antes de insertar.
+- Recálculo de FAQ: `faq_groups_window` (top `FAQ_MAX_GROUPS` firmas de filas `typed`, no seguimiento, en la ventana) y, para esas firmas pasadas como **un único** array JSON (`json_each(?2)`, así nunca se supera el límite de 100 parámetros), `faq_group_clients` (tripletas distintas firma/sesión/cliente: la API une filas que comparten sesión o `client_hash` diario en un mismo preguntante), `faq_group_examples` y `faq_group_votes`; `faq_clicks` cuenta clics en FAQ por texto normalizado. Escritura: `faq_insert_auto` (`ON CONFLICT DO NOTHING`), `faq_insert_cron_alias` y `faq_update_stats` (nunca cambia `status`, `pinned`, `position` ni un texto editado; la pregunta solo sigue la redacción nueva en candidatas auto sin editar, las aprobadas la guardan en `auto_question`), en lotes de 50 sentencias.
+- Retención: `purge_feedback_chunk` + `purge_interactions_chunk` en un mismo `batch` (eligen los mismos ids por `ORDER BY created_at, id`; lotes de 1000 hasta vaciar), `purge_orphan_feedback` y `purge_maintenance_runs`.
+- `run_expire_stale` (mismo lote, antes) marca `failed`/`stale` las ejecuciones `running` de hace más de 5 min; `run_start` inserta la ejecución solo si no hay otra `running` que empezara hace menos de 5 min (sin fila devuelta ⇒ 409 `run_in_progress`); `run_finish` registra el resultado.
+- Analítica: días en UTC (Colombia es UTC−5). `latency_percentile` se ejecuta una vez por percentil con el offset de rango más cercano calculado a partir de `analytics_totals.timed`. `interactions_page` pagina por clave (`created_at`, `id`) y busca con `instr` sobre `question_normalized` (sin comodines de `LIKE` que escapar).
+- `published_source`: metadatos del PDF de una versión **publicada** (el Worker web lo sirve desde R2).
+
