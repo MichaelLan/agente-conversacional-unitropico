@@ -95,7 +95,11 @@ class IngestionParams:
 
 @dataclass(frozen=True)
 class VersionRecord:
-    """The subset of ``document_versions`` the Workflow needs."""
+    """The subset of ``document_versions`` (and its document) the Workflow needs.
+
+    ``title``, ``version_label`` and ``document_type`` feed the contextual
+    embedding prefix; None when unknown.
+    """
 
     id: str
     document_id: str
@@ -103,6 +107,9 @@ class VersionRecord:
     source_r2_key: str
     source_sha256: str
     requires_review: bool
+    title: str | None = None
+    version_label: str | None = None
+    document_type: str | None = None
 
 
 @dataclass(frozen=True)

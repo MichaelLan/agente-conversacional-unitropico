@@ -28,6 +28,7 @@ from unitropico_ingestion.ports import (
     VersionRepository,
 )
 from unitropico_ingestion.services import ingestion
+from unitropico_ingestion.services.embedding_input import EmbeddingContext
 
 STATE_STEP = {
     "retries": {"limit": 3, "delay": "5 seconds", "backoff": "exponential"},
@@ -46,6 +47,7 @@ WORK_STEP = {
 # Workflow step -> (processing_events.step, default error code).
 _STEP_EVENTS = {
     "mark_processing": ("extract", ErrorCode.INTERNAL_ERROR),
+    "context": ("embed", ErrorCode.INTERNAL_ERROR),
     "ocr": ("extract", ErrorCode.OCR_FAILED),
     "chunk": ("chunk", ErrorCode.CHUNK_FAILED),
     "embed": ("embed", ErrorCode.EMBEDDING_FAILED),
@@ -96,6 +98,16 @@ def _stable_code(code: str) -> ErrorCode | None:
         return None
 
 
+def _context_of(version: VersionRecord) -> EmbeddingContext:
+    return EmbeddingContext.from_mapping(
+        {
+            "title": version.title,
+            "version_label": version.version_label,
+            "document_type": version.document_type,
+        }
+    )
+
+
 def _family(step_name: str) -> str:
     return "embed" if step_name.startswith("embed_") else step_name
 
@@ -108,6 +120,10 @@ async def run_ingestion(
     non_retryable: Callable[[str], BaseException],
 ) -> dict:
     """Run mark_processing → ocr → chunk → embed_n → index → finalize.
+
+    ``mark_processing`` also returns the document title, version label and
+    type from D1; ``embed_n`` prefixes them (with the chunk section) to the
+    embedding input.
 
     Any failure marks the version ``failed`` (code + sanitized detail + event)
     in a durable ``mark_failed`` step and ends the instance with
@@ -165,9 +181,26 @@ async def run_ingestion(
                 "document_id": version.document_id,
                 "source_r2_key": version.source_r2_key,
                 "source_sha256": version.source_sha256,
+                "context": _context_of(version).as_dict(),
             }
 
         source = await durable("mark_processing", STATE_STEP, _mark)()
+        if not isinstance(source.get("context"), dict):
+            # Instance resumed from a cached step written before the context
+            # existed: read the document metadata in its own durable step.
+            async def _context() -> dict:
+                current = await repo.get_version(version_id)
+                if current is None:
+                    raise IngestionError(
+                        ErrorCode.INVALID_SOURCE, "version_not_found", permanent=True
+                    )
+                return _context_of(current).as_dict()
+
+            source = {
+                **source,
+                "context": await durable("context", STATE_STEP, _context)(),
+            }
+        context = EmbeddingContext.from_mapping(source["context"])
         version = VersionRecord(
             id=version_id,
             document_id=source["document_id"],
@@ -213,6 +246,7 @@ async def run_ingestion(
                     batch=batch,
                     model=config.embedding_model,
                     dimensions=config.embedding_dimensions,
+                    context=context,
                 )
 
             embedded = await durable(f"embed_{batch}", WORK_STEP, _embed)()

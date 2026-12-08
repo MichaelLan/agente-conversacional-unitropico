@@ -19,6 +19,7 @@ from unitropico_ingestion.infra import d1_repository
 from unitropico_ingestion.infra.d1_repository import D1VersionRepository
 from unitropico_ingestion.services import ingestion
 from unitropico_ingestion.services.chunker import StructuralChunker
+from unitropico_ingestion.services.embedding_input import EMBEDDING_INPUT_VERSION
 from unitropico_ingestion.workflow import IngestionConfig, IngestionDeps, run_ingestion
 
 FIXTURE = Path(__file__).parent / "fixtures/firecrawl_parse_response.json"
@@ -157,7 +158,8 @@ def test_happy_path_ends_in_review_required_and_indexes_everything():
     assert f"ocr/{world.sha}/{OCR_KEY_SUFFIX}" in world.blobs.objects
     assert f"chunks/{VERSION_ID}/structural-v1.jsonl" in world.blobs.objects
     assert (
-        f"embeddings/{VERSION_ID}/structural-v1/{MODEL}/0.json" in world.blobs.objects
+        f"embeddings/{VERSION_ID}/structural-v1/{MODEL}/{EMBEDDING_INPUT_VERSION}/0.json"
+        in world.blobs.objects
     )
     assert world.events() == [
         ("extract", "started", None),
@@ -652,3 +654,80 @@ def test_unattributed_engine_error_uses_stable_code_and_current_step():
     assert version["status"] == "failed"
     assert version["error_detail"].startswith("step=index")
     assert ("index_vectors", "failed", "index_failed") in world.events()
+
+
+def _embedded_texts(world: World) -> list[str]:
+    texts, world.embedder.texts = world.embedder.texts, []
+    return texts
+
+
+def test_embedding_input_has_context_prefix_and_d1_text_is_raw():
+    """Vectors embed title, label, type and section; chunks.text stays raw."""
+    world = World()
+    world.run()
+    rows = world.db.query(
+        "SELECT text, section FROM chunks WHERE version_id = ? ORDER BY ordinal",
+        VERSION_ID,
+    )
+    texts = _embedded_texts(world)
+    assert len(texts) == len(rows)
+    for embedded, row in zip(texts, rows, strict=True):
+        prefix, body = embedded.split("\n\n", 1)
+        assert body == row["text"]
+        assert prefix.startswith(
+            "Documento: Reglamento de prueba (2026-1). Tipo: reglamento."
+        )
+        if row["section"]:
+            assert f"Sección: {row['section']}" in prefix
+        assert "Documento:" not in row["text"]
+    assert any(row["section"] for row in rows)
+
+
+def test_legacy_raw_text_embeddings_are_never_reused():
+    """A batch cached under the pre-context key is ignored and re-embedded."""
+    world = World()
+    world.run()
+    key = ingestion.embeddings_key(VERSION_ID, "structural-v1", MODEL, 0)
+    current = world.blobs.objects.pop(key)
+    legacy = f"embeddings/{VERSION_ID}/structural-v1/{MODEL}/0.json"
+    world.blobs.objects[legacy] = current
+    world.embedder.calls = 0
+    result = world.run(FakeStep())
+    assert world.embedder.calls == 1 and result["embedding_batches_reused"] == 0
+    assert key in world.blobs.objects
+
+
+def test_reprocess_after_metadata_change_reembeds_and_upserts_same_ids():
+    """A new title changes the inputs: re-embed, upsert same ids, delete none."""
+    world = World()
+    world.run()
+    ids = world.chunk_ids()
+    before = {i: world.index.vectors[i].values for i in ids}
+    _embedded_texts(world)
+    world.db.conn.execute(
+        "UPDATE documents SET title = 'Convocatoria alimentación' WHERE id = 'doc-1'"
+    )
+    world.embedder.calls = 0
+    upserts = len(world.index.upserts)
+    result = world.run(FakeStep())
+    assert world.embedder.calls == 1 and result["embedding_batches_reused"] == 0
+    assert world.chunk_ids() == ids
+    assert result["vectors_upserted"] == len(ids) and result["vectors_deleted"] == 0
+    assert sorted(world.index.upserts[upserts]) == sorted(ids)
+    assert all(world.index.vectors[i].values != before[i] for i in ids)
+    assert all("Convocatoria alimentación" in t for t in _embedded_texts(world))
+
+
+def test_resume_from_step_cached_without_context_reads_it_in_a_step():
+    """An instance whose mark_processing result predates the context still works."""
+    world = World()
+    cache: dict = {}
+    with pytest.raises(SimulatedCrash):
+        world.run(FakeStep(cache=cache, crash_after="mark_processing"))
+    legacy = json.loads(cache["mark_processing"])
+    del legacy["context"]
+    cache["mark_processing"] = json.dumps(legacy)
+    step = FakeStep(cache=cache)
+    world.run(step)
+    assert step.executed[:2] == ["context", "ocr"]
+    assert all(t.startswith("Documento: Reglamento") for t in _embedded_texts(world))

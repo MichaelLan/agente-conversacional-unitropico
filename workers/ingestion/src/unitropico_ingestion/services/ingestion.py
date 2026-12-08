@@ -28,6 +28,12 @@ from unitropico_ingestion.ports import (
     VersionRepository,
 )
 from unitropico_ingestion.services.corrections import apply_corrections
+from unitropico_ingestion.services.embedding_input import (
+    EMBEDDING_INPUT_VERSION,
+    EmbeddingContext,
+    embedding_input,
+    inputs_digest,
+)
 from unitropico_ingestion.services.ocr_parser import parse_ocr_response
 from unitropico_ingestion.services.overrides import apply_overrides
 
@@ -67,10 +73,21 @@ def pages_key(version_id: str, chunker_version: str) -> str:
 
 
 def embeddings_key(
-    version_id: str, chunker_version: str, model: str, batch: int
+    version_id: str,
+    chunker_version: str,
+    model: str,
+    batch: int,
+    input_version: str = EMBEDDING_INPUT_VERSION,
 ) -> str:
-    """Embeddings of one batch of ``EMBED_BATCH_SIZE`` chunks."""
-    return f"embeddings/{version_id}/{chunker_version}/{model}/{batch}.json"
+    """Embeddings of one batch of ``EMBED_BATCH_SIZE`` chunks.
+
+    ``input_version`` (``EMBEDDING_INPUT_VERSION``) keeps vectors computed from
+    another embedding input format (e.g. the raw-text keys without it) apart.
+    """
+    return (
+        f"embeddings/{version_id}/{chunker_version}/{model}/{input_version}/"
+        f"{batch}.json"
+    )
 
 
 def vectors_manifest_key(version_id: str) -> str:
@@ -374,8 +391,16 @@ async def embed_chunks(
     batch: int,
     model: str,
     dimensions: int,
+    context: EmbeddingContext | None = None,
 ) -> dict:
-    """Embed batch ``n`` (≤ 96 chunks) or reuse it from R2; validate dimensions."""
+    """Embed batch ``n`` (≤ 96 chunks) or reuse it from R2; validate dimensions.
+
+    Each input is the chunk text with its contextual prefix (``embedding_input``).
+    A cached batch is reused only when its ids, model, dimensions and the
+    digest of the exact inputs match: a changed title, label or section
+    re-embeds the batch even though the chunk ids did not change.
+    """
+    context = context or EmbeddingContext()
     chunks = (await _load_chunks(blobs, chunks_key))[
         batch * EMBED_BATCH_SIZE : (batch + 1) * EMBED_BATCH_SIZE
     ]
@@ -384,6 +409,11 @@ async def embed_chunks(
             ErrorCode.EMBEDDING_FAILED, f"empty_batch={batch}", permanent=True
         )
     ids = [chunk["id"] for chunk in chunks]
+    inputs = [
+        embedding_input(chunk["text"], chunk.get("section"), context)
+        for chunk in chunks
+    ]
+    digest = inputs_digest(inputs)
     key = embeddings_key(version_id, chunker_version, model, batch)
     cached = await blobs.get(key)
     if cached is not None:
@@ -396,10 +426,12 @@ async def embed_chunks(
             and stored.get("model") == model
             and stored.get("dimensions") == dimensions
             and stored.get("ids") == ids
+            and stored.get("input_version") == EMBEDDING_INPUT_VERSION
+            and stored.get("inputs_sha256") == digest
             and _valid_vectors(stored.get("vectors"), len(ids), dimensions)
         ):
             return {"batch": batch, "count": len(ids), "reused": True}
-    vectors = await embedder.embed([chunk["text"] for chunk in chunks])
+    vectors = await embedder.embed(inputs)
     if not isinstance(vectors, list) or len(vectors) != len(ids):
         raise IngestionError(
             ErrorCode.EMBEDDING_FAILED, "count_mismatch", permanent=True
@@ -411,7 +443,14 @@ async def embed_chunks(
             f"dimension_mismatch expected={dimensions} got={got}",
             permanent=True,
         )
-    payload = {"model": model, "dimensions": dimensions, "ids": ids, "vectors": vectors}
+    payload = {
+        "model": model,
+        "dimensions": dimensions,
+        "input_version": EMBEDDING_INPUT_VERSION,
+        "inputs_sha256": digest,
+        "ids": ids,
+        "vectors": vectors,
+    }
     await blobs.put(key, json.dumps(payload).encode("utf-8"), content_type=JSON)
     return {"batch": batch, "count": len(ids), "reused": False}
 
@@ -484,7 +523,7 @@ async def index_chunks(
         version.id,
         step="embed",
         status="succeeded",
-        detail=f"model={model} batches={batches}",
+        detail=f"model={model} input={EMBEDDING_INPUT_VERSION} batches={batches}",
     )
     await repo.log_event(
         version.id,

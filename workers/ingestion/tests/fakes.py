@@ -12,7 +12,7 @@ from unitropico_ingestion.domain.ingestion import ErrorCode, IngestionError
 from unitropico_ingestion.ports import VectorRecord
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-MIGRATION = REPO_ROOT / "infra/d1/migrations/0001_initial.sql"
+MIGRATIONS_DIR = REPO_ROOT / "infra/d1/migrations"
 QUERIES = REPO_ROOT / "infra/d1/queries.sql"
 MAX_STEP_RESULT_BYTES = 1024 * 1024
 
@@ -25,6 +25,14 @@ def read_repo_file(path: Path) -> str:
             "infra/d1 and must run inside the full repository checkout"
         )
     return path.read_text(encoding="utf-8")
+
+
+def migration_files() -> list[Path]:
+    """Return the D1 migrations in the order wrangler applies them."""
+    files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    if not files:
+        read_repo_file(MIGRATIONS_DIR / "0001_initial.sql")  # clear error
+    return files
 
 
 # -- D1 ---------------------------------------------------------------------------
@@ -65,11 +73,12 @@ class FakeD1:
     """D1 binding over in-memory SQLite with the real migration applied."""
 
     def __init__(self):
-        """Apply ``infra/d1/migrations/0001_initial.sql``."""
+        """Apply every ``infra/d1/migrations/*.sql`` in sorted (wrangler) order."""
         self.conn = sqlite3.connect(":memory:", autocommit=True)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
-        self.conn.executescript(read_repo_file(MIGRATION))
+        for migration in migration_files():
+            self.conn.executescript(read_repo_file(migration))
         self.fail_next_batch = 0
 
     def prepare(self, sql: str) -> FakeStatement:
@@ -99,7 +108,14 @@ class FakeD1:
         """Return the version row."""
         return self.query("SELECT * FROM document_versions WHERE id = ?", version_id)[0]
 
-    def seed(self, *, version_id: str, pdf: bytes, requires_review: int = 1) -> dict:
+    def seed(
+        self,
+        *,
+        version_id: str,
+        pdf: bytes,
+        requires_review: int = 1,
+        version_label: str | None = "2026-1",
+    ) -> dict:
         """Insert a document and an ``uploaded`` version as the admin API would."""
         digest = sha256(pdf).hexdigest()
         self.conn.execute(
@@ -107,11 +123,13 @@ class FakeD1:
             "VALUES ('doc-1', 'Reglamento de prueba', 'reglamento')"
         )
         self.conn.execute(
-            "INSERT INTO document_versions (id, document_id, source_r2_key, "
-            "source_sha256, source_bytes, requires_review) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO document_versions (id, document_id, version_label, "
+            "source_r2_key, source_sha256, source_bytes, requires_review) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 version_id,
                 "doc-1",
+                version_label,
                 f"raw/{digest}.pdf",
                 digest,
                 len(pdf),

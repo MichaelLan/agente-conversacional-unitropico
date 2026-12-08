@@ -45,10 +45,11 @@ CORRECTIONS_REV = "SELECT corrections_rev FROM document_versions WHERE id = ?1;"
 CLEAR_CORRECTIONS_DIRTY = """UPDATE document_versions SET corrections_dirty = 0
 WHERE id = ?1 AND corrections_rev = ?2 AND status = 'extracted';"""
 
-GET_VERSION = """SELECT id, document_id, status, source_r2_key, source_sha256,
-       requires_review
-FROM document_versions
-WHERE id = ?1;"""
+GET_VERSION = """SELECT v.id, v.document_id, v.status, v.source_r2_key, v.source_sha256,
+       v.requires_review, v.version_label, d.title, d.document_type
+FROM document_versions AS v
+JOIN documents AS d ON d.id = v.document_id
+WHERE v.id = ?1;"""
 
 START_PROCESSING = """UPDATE document_versions
 SET status = 'processing',
@@ -109,6 +110,10 @@ def _changes(result: object) -> int:
     return int(changes)
 
 
+def _optional_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
 class D1VersionRepository:
     """Implement ``VersionRepository`` with bound parameters only."""
 
@@ -131,6 +136,9 @@ class D1VersionRepository:
             source_r2_key=str(_field(row, "source_r2_key")),
             source_sha256=str(_field(row, "source_sha256")),
             requires_review=bool(_field(row, "requires_review")),
+            title=_optional_text(_field(row, "title")),
+            version_label=_optional_text(_field(row, "version_label")),
+            document_type=_optional_text(_field(row, "document_type")),
         )
 
     async def _run(self, sql: str, *args: object) -> int:

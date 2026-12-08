@@ -31,12 +31,35 @@ la hace siempre el administrador a mano desde la API.
 
 | Paso | Qué hace | Reintentos |
 |---|---|---|
-| `mark_processing` | `→ processing`, `processing_attempts + 1`, evento `extract/started`. Si ya está en `processing` (reanudación), lo acepta sin contar otro intento. Si está en `published`, falla con `invalid_state`. | 3, exponencial |
+| `mark_processing` | `→ processing`, `processing_attempts + 1`, evento `extract/started`. Si ya está en `processing` (reanudación), lo acepta sin contar otro intento. Si está en `published`, falla con `invalid_state`. Devuelve también el contexto del documento (`documents.title`, `documents.document_type`, `document_versions.version_label`, leídos con un `JOIN` en `GET_VERSION`) para el prefijo de embeddings. Si una instancia se reanuda con un resultado cacheado sin contexto, un paso `context` lo lee de D1. | 3, exponencial |
 | `ocr` | Reutiliza `ocr/{sha}/{OCR_VERSION}-p{OCR_MAX_PAGES}.json` de R2 si existe (no se paga otra vez). Si no existe, lee `source_r2_key` y comprueba `%PDF`, ≤ 50 MB y que el sha256 coincida; después hace un POST a Firecrawl Parse v2, valida la respuesta (`parse_ocr_response`: éxito, páginas, sin truncar) y solo entonces guarda el JSON crudo. Una respuesta truncada (`totalPages > numPages`) o inválida no se cachea. Si `mark_extracted` no cambia nada, falla con `invalid_state`. Pasa a `extracted` con `page_count` y `extraction_r2_key`. | **1** (cada intento puede facturarse) |
 | `chunk` | Parte el OCR por página física (`data.pages[]`, o `<!-- page N -->` como respaldo). Antes de trocear aplica las **correcciones de texto activas** de la versión sobre las páginas preparadas (ver abajo) y limpia `corrections_dirty` si no cambiaron durante el paso. Después usa `StructuralChunker`, guarda `chunks/{version_id}/{chunker_version}.jsonl` y reemplaza los chunks en D1 en lotes atómicos; FTS se actualiza por triggers. Con 0 chunks falla con `ocr_empty`; con una corrección inaplicable, con `correction_not_applicable`. | 3 (los dos errores anteriores son permanentes) |
-| `embed_{n}` | Lotes de ≤ 96 chunks. Reutiliza `embeddings/{version_id}/{chunker_version}/{model}/{n}.json` si los ids, el modelo y las dimensiones coinciden. Si no, llama al gateway, valida las dimensiones y guarda el resultado. | 3 |
+| `embed_{n}` | Lotes de ≤ 96 chunks. Embebe el texto del chunk **con un prefijo de contexto** (ver abajo). Reutiliza `embeddings/{version_id}/{chunker_version}/{model}/{EMBEDDING_INPUT_VERSION}/{n}.json` si los ids, el modelo, las dimensiones, la versión de entrada y el `inputs_sha256` (hash de las entradas exactas) coinciden. Si no, llama al gateway, valida las dimensiones y guarda el resultado. | 3 |
 | `index` | Upsert en Vectorize (≤ 1000 por lote) con `id = chunks.id` y metadata `{version_id, document_id}`. Borra con `deleteByIds` los ids que quedaron de ejecuciones anteriores, calculados desde el manifiesto `vectors/{version_id}/manifest.json`. El manifiesto se amplía a «viejos ∪ nuevos» antes del upsert y se reduce a «nuevos» al terminar, así que un fallo a mitad no pierde ids huérfanos. | 3 |
 | `finalize` | `extracted → review_required` (si `requires_review=1`) o `ready`. Evento `review`. | 3 |
+
+### Entrada contextual de embeddings (paso `embed_{n}`)
+
+El chunker corta por ARTÍCULO, así que un chunk con el monto del apoyo puede no
+repetir el nombre del programa ni la convocatoria. El texto enviado al modelo
+de embeddings (`services/embedding_input.py`) es:
+
+```text
+Documento: <title> (<version_label>). Tipo: <document_type>. Sección: <section>.
+
+<texto del chunk>
+```
+
+`section` es la ruta de encabezados del chunk (`CAPÍTULO II > ARTÍCULO 9. …`,
+ya incluye los padres). Los campos ausentes se omiten y cada uno se acota a 300
+caracteres. **`chunks.text` en D1 no cambia** (FTS y la validación literal de
+citas siguen usando el texto crudo) y los ids tampoco (dependen del texto y de
+`chunker_version`), así que un reproceso hace upsert sobre los mismos ids de
+Vectorize y `deleteByIds` no borra nada. `EMBEDDING_INPUT_VERSION` (`ctx-v1`)
+forma parte de la clave R2: los embeddings antiguos de texto crudo
+(`.../{model}/{n}.json`) nunca se reutilizan. Cambiar el formato del prefijo
+exige subir esa constante. Cambiar el título, la etiqueta o una sección y
+reprocesar recalcula el lote, porque cambia `inputs_sha256`.
 
 ### Correcciones de texto OCR (paso `chunk`)
 
@@ -277,8 +300,8 @@ pywrangler; no se edita a mano. `python_modules/`, `.venv-workers/` y
 
 Los tests (CPython, sin `js` ni `workers`) usan fakes de todos los puertos:
 
-- una D1 sobre `sqlite3` en memoria que aplica la migración real
-  `infra/d1/migrations/0001_initial.sql`;
+- una D1 sobre `sqlite3` en memoria que aplica **todas** las migraciones reales
+  `infra/d1/migrations/*.sql` en orden alfabético (el de wrangler);
 - un motor de `step` falso con caché por nombre, reintentos según `config`,
   `NonRetryableError` y caídas simuladas para reanudar;
 - un `js` falso para el multipart de Firecrawl;

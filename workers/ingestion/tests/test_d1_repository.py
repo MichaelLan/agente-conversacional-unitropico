@@ -257,3 +257,12 @@ def test_active_overrides_is_the_canonical_query():
     assert " ".join(d1_repository.ACTIVE_OVERRIDES.split()) == _canonical(
         "active_overrides_by_version"
     )
+
+
+def test_get_version_reads_document_context():
+    """get_version joins the document title and type and the version label."""
+    db, repo = _repo()
+    version = asyncio.run(repo.get_version("v1"))
+    assert version.title == "Reglamento de prueba"
+    assert version.document_type == "reglamento"
+    assert version.version_label == "2026-1"
