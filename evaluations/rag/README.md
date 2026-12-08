@@ -49,6 +49,17 @@ harness no puede verificar el modo efectivo (el contrato no lo expone; `hybrid`
 degrada a léxico si falta Vectorize, ver `apps/rag/README.md`): revisar el log
 `retrieval_degraded` del servidor y anotarlo con `--note`.
 
+## Límite de tasa y ampliaciones recientes
+
+- `--delay SEGUNDOS` (defecto 3.5) espacia las peticiones; un HTTP 429 se reintenta
+  hasta 3 veces respetando `Retry-After` (límite de la API: 20 peticiones/60 s por IP).
+- `document_map.json` ya lleva `document_ids`, `version_ids` y títulos exactos de D1
+  (`docs/DEPLOYED.md`). `blk-001`/`blk-002` se desbloquearon (hay texto en las 216
+  páginas) y se añadieron 8 candidatas coloquiales `col-001..008` (dev, sin validar).
+  Campo opcional `expected_reason` (p. ej. `small_talk`, `out_of_scope`; contrato v1.1)
+  en ítems `abstain`; se copia al informe de `answer`.
+- Los informes `reports/*-NOT-A-RESULT.*` están en `.gitignore`.
+
 ## Dataset
 
 - Esquema: [`datasets/schema.md`](datasets/schema.md). Candidatas:

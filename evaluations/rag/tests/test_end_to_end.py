@@ -199,7 +199,16 @@ def _fake_rag(path, body):
 
 def test_cli_retrieval_answer_compare_and_annotations(fake_server, tmp_path, capsys):
     server = fake_server(_fake_rag)
-    common = ["--base-url", server.url, "--out-dir", str(tmp_path), "--split", "all"]
+    common = [
+        "--base-url",
+        server.url,
+        "--out-dir",
+        str(tmp_path),
+        "--split",
+        "all",
+        "--delay",
+        "0",
+    ]
     assert (
         main(["retrieval", *common, "--label", "lex", "--mode", "lexical", "-k", "3"])
         == 0

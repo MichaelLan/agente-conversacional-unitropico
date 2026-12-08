@@ -114,6 +114,7 @@ def score_answer(item: Item, result: HttpResult, docmap: DocumentMap) -> dict:
         "error": result.error,
         "status": status,
         "reason": body.get("reason"),
+        "expected_reason": item.expected_reason,
         "answer": body.get("answer"),
         "reference_answer": item.reference_answer,
         "history": list(item.history),

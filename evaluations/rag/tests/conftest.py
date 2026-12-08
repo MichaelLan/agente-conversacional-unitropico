@@ -14,6 +14,7 @@ class FakeServer:
     def __init__(self, handler: Handler) -> None:
         self.handler = handler
         self.requests: list[tuple[str, dict]] = []
+        self.headers: list[dict[str, str]] = []
         outer = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -21,6 +22,7 @@ class FakeServer:
                 length = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
                 outer.requests.append((self.path, body))
+                outer.headers.append({k.lower(): v for k, v in self.headers.items()})
                 status, payload = outer.handler(self.path, body)
                 raw = (
                     payload

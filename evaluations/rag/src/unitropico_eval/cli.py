@@ -97,6 +97,12 @@ def _add_run(parser: argparse.ArgumentParser, default_path: str) -> None:
         help="RETRIEVAL_MODE configurado en el servidor (declarado, no verificable)",
     )
     parser.add_argument("--timeout", type=float, default=60.0)
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=3.5,
+        help="segundos entre peticiones (límite de la API: 20 peticiones/60 s por IP)",
+    )
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_REPORTS)
     parser.add_argument("--note", default="", help="nota visible en el informe")
 
@@ -140,10 +146,10 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     errors = validate_dataset(records, docmap.page_counts)
     for error in errors:
         print(f"ERROR {error}", file=sys.stderr)
-    expected = assign_splits(
-        [(r["id"], r["category"]) for r in records], seed=args.seed
-    )
-    drift = [r["id"] for r in records if r.get("split") != expected.get(r["id"])]
+    # ``col-*`` items were added to dev after the draft split was frozen.
+    seeded = [r for r in records if not str(r.get("id", "")).startswith("col-")]
+    expected = assign_splits([(r["id"], r["category"]) for r in seeded], seed=args.seed)
+    drift = [r["id"] for r in seeded if r.get("split") != expected.get(r["id"])]
     if drift:
         print(
             f"AVISO {len(drift)} ítems no coinciden con el split sembrado "
@@ -169,7 +175,7 @@ def _run(args: argparse.Namespace) -> int:
     if not chosen:
         print("ningún ítem seleccionado", file=sys.stderr)
         return 2
-    client = JsonClient(args.base_url, timeout=args.timeout)
+    client = JsonClient(args.base_url, timeout=args.timeout, delay=args.delay)
     started = _now()
 
     def progress(item_id: str) -> None:

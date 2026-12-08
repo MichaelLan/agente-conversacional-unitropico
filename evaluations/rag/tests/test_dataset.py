@@ -36,7 +36,7 @@ VALID = {
 
 def test_candidates_satisfy_schema():
     items = load_dataset(CANDIDATES, DOCMAP.page_counts)
-    assert 40 <= len(items) <= 60
+    assert 40 <= len(items) <= 70
 
 
 def test_every_answer_item_has_gold_and_drafts_are_unvalidated():
@@ -69,7 +69,8 @@ def test_candidate_mix_and_split_ratio():
 
 
 def test_candidate_splits_match_seeded_assignment():
-    records = load_records(CANDIDATES)
+    # col-* are later dev-only additions (colloquial/small talk), not part of the draft
+    records = [r for r in load_records(CANDIDATES) if not r["id"].startswith("col-")]
     expected = assign_splits([(r["id"], r["category"]) for r in records])
     assert {r["id"]: r["split"] for r in records} == expected
 
@@ -127,7 +128,11 @@ def test_select_filters_split_category_and_blocked():
     items = load_dataset(CANDIDATES, DOCMAP.page_counts)
     dev = select(items, "dev")
     assert dev and all(i.split == "dev" and not i.blocked for i in dev)
-    assert any(i.blocked for i in select(items, "all", include_blocked=True))
+    from dataclasses import replace
+
+    blocked = replace(items[0], flags=("blocked_by_missing_ocr",))
+    assert select([blocked], "all") == []
+    assert select([blocked], "all", include_blocked=True) == [blocked]
     oos = select(items, "all", ("out_of_scope",))
     assert oos and all(i.category == "out_of_scope" for i in oos)
 
@@ -172,3 +177,22 @@ def test_document_map_rejects_ambiguous_keys():
 def test_repository_document_map_covers_corpus_sha256():
     assert len(DOCMAP.page_counts) == 7
     assert len(DOCMAP.by_sha) == 7
+
+
+def test_expected_reason_validation():
+    from unitropico_eval.dataset import validate_record
+
+    base = {
+        "id": "x",
+        "split": "dev",
+        "category": "out_of_scope",
+        "question": "hola",
+        "expected_behavior": "abstain",
+        "gold": [],
+        "source": "draft_from_corpus",
+        "validated": False,
+        "notes": "n",
+    }
+    assert validate_record(base | {"expected_reason": "small_talk"}, {}) == []
+    assert validate_record(base | {"expected_reason": "out_of_scope"}, {}) == []
+    assert validate_record(base | {"expected_reason": "bogus"}, {})

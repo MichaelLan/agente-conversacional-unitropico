@@ -15,6 +15,16 @@ CATEGORIES = ("in_scope", "out_of_scope", "validity", "contradiction", "follow_u
 BEHAVIORS = ("answer", "abstain")
 SOURCES = ("draft_from_corpus", "validated_by_staff")
 FLAGS = ("blocked_by_missing_ocr", "ocr_defect_on_gold_page", "multi_document")
+# Abstention reasons of the answer contract (v1.1 adds small_talk, out_of_scope).
+ABSTAIN_REASONS = (
+    "no_evidence",
+    "model_abstained",
+    "invalid_output",
+    "invalid_citation",
+    "stale_source",
+    "small_talk",
+    "out_of_scope",
+)
 ROLES = ("user", "assistant")
 DEFAULT_SEED = 20261118
 DEFAULT_TEST_FRACTION = 0.3
@@ -32,6 +42,7 @@ _ITEM_KEYS = {
     "validated",
     "notes",
     "flags",
+    "expected_reason",
 }
 _REQUIRED_KEYS = {
     "id",
@@ -73,6 +84,7 @@ class Item:
     history: tuple[dict, ...] = ()
     reference_answer: str | None = None
     flags: tuple[str, ...] = field(default_factory=tuple)
+    expected_reason: str | None = None
 
     @property
     def blocked(self) -> bool:
@@ -126,6 +138,11 @@ def validate_record(record: object, page_counts: dict[str, int]) -> list[str]:
         errors.append(f"{rid}: flags inválidos {flags!r}")
         flags = []
     errors.extend(_validate_history(rid, record))
+    if "expected_reason" in record and (
+        record["expected_reason"] not in ABSTAIN_REASONS
+        or record["expected_behavior"] != "abstain"
+    ):
+        errors.append(f"{rid}: expected_reason inválido o ítem no abstain")
     if "reference_answer" in record and not (
         isinstance(record["reference_answer"], str) and record["reference_answer"]
     ):
@@ -215,6 +232,7 @@ def _to_item(record: dict) -> Item:
         history=tuple(record.get("history") or ()),
         reference_answer=record.get("reference_answer"),
         flags=tuple(record.get("flags", ())),
+        expected_reason=record.get("expected_reason"),
     )
 
 
