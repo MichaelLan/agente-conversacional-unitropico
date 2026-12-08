@@ -5,6 +5,9 @@ import { defineConfig, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import ui from '@nuxt/ui/vite'
 
+/** Iconos que se empaquetan siempre (`lucide:nombre`). */
+const BUNDLED_ICONS: string[] = JSON.parse(readFileSync(resolve(import.meta.dirname, 'bundled-icons.json'), 'utf8'))
+
 /** Una app instalable: su HTML, scope, página sin conexión y prefijos que su SW ignora. */
 interface PwaApp { html: string; sw: string; scope: string; offline: string; manifest: string; icons: string; exclude: string[] }
 
@@ -67,7 +70,9 @@ export default defineConfig({
       router: false,
       autoImport: false,
       // Iconos lucide empaquetados en el build (sin pedirlos a api.iconify.design).
-      icon: { clientBundle: { scan: true } },
+      // `scan` no ve los nombres armados en tiempo de ejecución: la lista explícita
+      // (bundled-icons.json, verificada por tests/icons.test.mjs) los cubre.
+      icon: { clientBundle: { scan: true, icons: BUNDLED_ICONS } },
       components: false,
       ui: {
         // Verde institucional sobrio + neutros slate. Ajustes finos en main.css.
