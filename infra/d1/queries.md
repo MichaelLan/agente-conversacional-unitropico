@@ -184,3 +184,9 @@ Solo las usa `apps/api` (`infra/d1_interactions.py`, `d1_faq.py`, `d1_analytics.
 - Analítica: días en UTC (Colombia es UTC−5). `latency_percentile` se ejecuta una vez por percentil con el offset de rango más cercano calculado a partir de `analytics_totals.timed`. `interactions_page` pagina por clave (`created_at`, `id`) y busca con `instr` sobre `question_normalized` (sin comodines de `LIKE` que escapar).
 - `published_source`: metadatos del PDF de una versión **publicada** (el Worker web lo sirve desde R2).
 
+
+## 7. Revisión del dataset de evaluación (migración 0003)
+
+- `eval_document_upsert` + `eval_item_upsert` van en un único `batch` (importación atómica). `eval_item_upsert` con `chat_json` NULL conserva la instantánea guardada (`COALESCE`) y nunca toca `eval_reviews`. La importación es un reemplazo completo: en el mismo `batch`, `eval_review_delete` (ítems cambiados o ausentes) y luego `eval_item_delete` (ausentes) preceden a los upserts; la FK exige borrar la revisión antes que el ítem.
+- `eval_items_brief` alimenta el diff de la importación (creados/actualizados/sin cambios y revisados que cambiaron); `eval_items_all` lista en `position, id` con la revisión (decisión NULL = pendiente) y es también la base del export.
+- `eval_review_upsert` conserva `reviewed_at` (primera decisión) y devuelve la fila con `RETURNING`; `eval_review_delete` devuelve la fila borrada (ninguna = no había revisión).

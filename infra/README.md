@@ -13,10 +13,11 @@ Aquí **no** hay código de runtime ni configuración de despliegue. Cada app co
 |---|---|
 | `d1/migrations/0001_initial.sql` | Migración inicial en formato `wrangler d1 migrations` (`NNNN_nombre.sql`, sin `BEGIN`/`COMMIT`): `documents`, `document_versions`, `chunks`, `chunks_fts` (FTS5 external-content, `unicode61 remove_diacritics 2`), `processing_events` (append-only: triggers que abortan `UPDATE` y `DELETE` con `processing_events_append_only`; pasos admitidos incluyen `correct`), `text_corrections` (correcciones literales de OCR con borrado lógico), `page_overrides` (sustituciones de página completa con borrado lógico) y la vista `v_chunk_registry`. |
 | `d1/migrations/0002_usage_analytics.sql` | Aditiva (solo crea tablas e índices; segura sobre la base de producción con datos): `chat_interactions` (registro seudónimo de `/chat`), `chat_feedback`, `faq_entries` (+ 8 semillas aprobadas), `faq_signature_aliases` y `maintenance_runs`. La escribe solo `apps/api`. |
+| `d1/migrations/0003_eval_reviews.sql` | Aditiva: `eval_documents` (clave del dataset → `version_id`, `page_count`), `eval_items` (ítem original `item_json`, última instantánea del chat `chat_json`, `position`) y `eval_reviews` (`decision` `correct\|fix\|discard`, `edited_item_json` obligatorio ⇔ `fix`, `comment` ≤ 2000, FK a `eval_items`). Revisión del dataset RAG desde el panel admin; la escribe solo `apps/api`. Sin datos personales. |
 | `d1/queries.sql` | SQL canónico de los adaptadores (búsqueda FTS, catálogo, ingesta idempotente, mantenimiento, registro de uso, FAQ, analítica y retención). |
 | `d1/queries.md` | Cómo usar esas consultas, el algoritmo de escape FTS5 y los límites de D1. |
 | `d1/tests/fts_query.py` | Referencia pura de `build_fts5_query` (el RAG la copia). |
-| `d1/tests/test_schema.py`, `d1/tests/test_fts_query.py`, `d1/tests/test_usage_schema.py` | Verificación con SQLite real (unittest, stdlib); aplican todas las migraciones en orden. |
+| `d1/tests/test_schema.py`, `d1/tests/test_fts_query.py`, `d1/tests/test_usage_schema.py`, `d1/tests/test_eval_schema.py` | Verificación con SQLite real (unittest, stdlib); aplican todas las migraciones en orden. |
 | `vectorize/README.md` | Diseño del índice, metadatos, comandos (no ejecutados) y límites. |
 
 ## Modelo de datos (resumen)

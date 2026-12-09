@@ -152,7 +152,7 @@ class MigrationTests(SchemaTestCase):
     def test_migrations_in_wrangler_naming(self) -> None:
         self.assertEqual(
             [path.name for path in MIGRATIONS],
-            ["0001_initial.sql", "0002_usage_analytics.sql"],
+            ["0001_initial.sql", "0002_usage_analytics.sql", "0003_eval_reviews.sql"],
         )
 
     def test_migration_has_no_explicit_transactions(self) -> None:

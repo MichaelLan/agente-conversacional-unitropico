@@ -553,3 +553,56 @@ SELECT v.id AS version_id, v.source_r2_key AS r2_key, v.source_bytes AS bytes,
 v.source_sha256 AS sha256, v.version_label AS version_label, d.title AS title FROM
 document_versions v JOIN documents d ON d.id = v.document_id WHERE v.id = ?1 AND
 v.status = 'published';
+
+-- ---------------------------------------------------------------------------
+-- RAG evaluation dataset review (0003, admin panel "Evaluación").
+-- ---------------------------------------------------------------------------
+
+-- name: eval_document_upsert
+-- ?1 key, ?2 title, ?3 version_id or NULL, ?4 page_count, ?5 now.
+INSERT INTO eval_documents (key, title, version_id, page_count, imported_at) VALUES
+(?1, ?2, ?3, ?4, ?5) ON CONFLICT (key) DO UPDATE SET title = excluded.title,
+version_id = excluded.version_id, page_count = excluded.page_count, imported_at =
+excluded.imported_at;
+
+-- name: eval_documents_all
+SELECT key, title, version_id, page_count, imported_at FROM eval_documents ORDER BY key;
+
+-- name: eval_items_brief
+-- Current item JSON and whether it has a review (import diff).
+SELECT i.id, i.item_json, r.item_id IS NOT NULL AS reviewed FROM eval_items i LEFT JOIN
+eval_reviews r ON r.item_id = i.id;
+
+-- name: eval_item_upsert
+-- ?1 id, ?2 position, ?3 item JSON, ?4 chat JSON or NULL (NULL keeps the stored
+-- snapshot), ?5 now. Never touches eval_reviews.
+INSERT INTO eval_items (id, position, item_json, chat_json, imported_at) VALUES (?1, ?2,
+?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET position = excluded.position, item_json =
+excluded.item_json, chat_json = COALESCE(excluded.chat_json, eval_items.chat_json),
+imported_at = excluded.imported_at;
+
+-- name: eval_items_all
+-- Items in file order with their review (NULL decision = pending).
+SELECT i.id, i.position, i.item_json, i.chat_json, i.imported_at, r.decision,
+r.edited_item_json, r.comment, r.reviewed_at, r.updated_at FROM eval_items i LEFT JOIN
+eval_reviews r ON r.item_id = i.id ORDER BY i.position, i.id;
+
+-- name: eval_item_by_id
+SELECT id, item_json FROM eval_items WHERE id = ?1;
+
+-- name: eval_review_upsert
+-- ?1 item id, ?2 decision, ?3 edited item JSON or NULL, ?4 comment or NULL, ?5 now.
+-- reviewed_at keeps the first decision time.
+INSERT INTO eval_reviews (item_id, decision, edited_item_json, comment, reviewed_at,
+updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT (item_id) DO UPDATE SET decision
+= excluded.decision, edited_item_json = excluded.edited_item_json, comment =
+excluded.comment, updated_at = excluded.updated_at RETURNING item_id, decision,
+edited_item_json, comment, reviewed_at, updated_at;
+
+-- name: eval_item_delete
+-- ?1 item id. Run after eval_review_delete for the same id (FK from eval_reviews).
+DELETE FROM eval_items WHERE id = ?1;
+
+-- name: eval_review_delete
+-- Back to pending. No row returned = there was no review.
+DELETE FROM eval_reviews WHERE item_id = ?1 RETURNING item_id;
