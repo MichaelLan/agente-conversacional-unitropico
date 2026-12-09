@@ -54,12 +54,25 @@ GENERIC_WORDS = frozenset(
     }
 )  # fmt: skip
 
+FOMENTO_FAMILY_QUERY = (
+    "Política de Bienestar Universitario, línea de fomento socioeconómico: "
+    "descuentos en la matrícula y estímulos"
+)
+# Folded words that point to the fomento line (Acuerdo 044): a question that
+# mentions them also retrieves the fomento family query, even when specific.
+FOMENTO_WORDS = frozenset(
+    {
+        "descuento", "descuentos", "exoneracion", "exoneraciones",
+        "matricula", "matriculas", "estimulo", "estimulos", "fomento",
+        "exonerar", "exonerado", "exonerada",
+    }
+)  # fmt: skip
+
 BROAD_FAMILY_QUERIES: tuple[str, ...] = (
     "Apoyo Socioeconómico de Alimentación del programa Bien-Estar Contigo: "
     "requisitos, valor y convocatoria",
     "Programa Renta Joven: requisitos y valor de las transferencias monetarias",
-    "Política de Bienestar Universitario, línea de fomento socioeconómico: "
-    "descuentos en la matrícula y estímulos",
+    FOMENTO_FAMILY_QUERY,
 )
 
 
@@ -71,6 +84,11 @@ def is_broad_welfare_question(text: str) -> bool:
     if not any(word in WELFARE_WORDS for word in content):
         return False
     return all(word in WELFARE_WORDS or word in GENERIC_WORDS for word in content)
+
+
+def is_fomento_question(text: str) -> bool:
+    """Whether ``text`` mentions discounts, exonerations, tuition or stimuli."""
+    return any(word in FOMENTO_WORDS for word in query_terms(text)[0])
 
 
 def merge_with_representation(

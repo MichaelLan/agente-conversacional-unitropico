@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -42,7 +43,9 @@ from unitropico_rag.domain.text import (
 )
 from unitropico_rag.services.broad import (
     BROAD_FAMILY_QUERIES,
+    FOMENTO_FAMILY_QUERY,
     is_broad_welfare_question,
+    is_fomento_question,
     merge_with_representation,
 )
 from unitropico_rag.services.chat_model import GeneratorChatModel, message_usage
@@ -92,6 +95,28 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
             raise ValueError("duplicate key")
         result[key] = value
     return result
+
+
+_PRIVATE_USE = "[\ue000-\uf8ff]"
+# Provider citation markers ("citeturn0", "filecite" + "turn0file0", often
+# wrapped in private-use characters) must never reach the student.
+_PROVIDER_MARKER = re.compile(
+    f"{_PRIVATE_USE}*(?:file)?cite(?:{_PRIVATE_USE}*turn\\d+(?:[a-z]+\\d+)?)+"
+    f"{_PRIVATE_USE}*"
+)
+_STRAY_PRIVATE_USE = re.compile(f"{_PRIVATE_USE}+")
+
+
+def strip_provider_markers(text: str) -> str:
+    """Remove provider citation markers and stray private-use characters."""
+    text = _PROVIDER_MARKER.sub("", text)
+    text = _STRAY_PRIVATE_USE.sub("", text)
+    return "\n".join(" ".join(line.split()) for line in text.strip().split("\n"))
+
+
+def is_incomplete(answer: str) -> bool:
+    """Whether the answer was cut right after announcing a list ("...:")."""
+    return answer.rstrip().endswith(":")
 
 
 def normalize_whitespace(text: str) -> str:
@@ -443,9 +468,11 @@ class AnswerService:
             ) | RunnableLambda(self._aparse_rewrite, name="parse_rewrite")
         self._prompt = build_answer_prompt(system_prompt)
         self._chain: Runnable[dict[str, Any], AnswerResult] | None = None
+        self._generation: Runnable[dict[str, Any], BaseMessage] | None = None
         if generator is not None:
+            self._generation = self._prompt | generator
             self._chain = (
-                RunnablePassthrough.assign(message=self._prompt | generator)
+                RunnablePassthrough.assign(message=self._generation)
                 | RunnableLambda(self._aparse, name="parse_candidate")
                 | RunnableLambda(self._averify, name="verify_citations")
                 | RunnableLambda(self._arevalidate, name="revalidate_catalog")
@@ -545,6 +572,15 @@ class AnswerService:
             and is_broad_welfare_question(query.question)
         )
 
+    def _fomento(self, query: AnswerQuery) -> bool:
+        """Whether a standalone question touches tuition discounts or stimuli."""
+        return (
+            not query.history
+            and self._broad_per_family > 0
+            and bool(self._broad_queries)
+            and is_fomento_question(query.question)
+        )
+
     @staticmethod
     def _off_topic(result: RetrievalResult, question: str) -> bool:
         """Whether a weak retrieval looks off-topic: skip the rewrite pass.
@@ -635,7 +671,10 @@ class AnswerService:
         return fuse_results(original, extra)
 
     async def _broad_retrieval(
-        self, query: AnswerQuery, trace: _Trace
+        self,
+        query: AnswerQuery,
+        trace: _Trace,
+        family_queries: Sequence[str] | None = None,
     ) -> RetrievalResult:
         """Retrieve the question and each program-family query; merge fairly.
 
@@ -646,7 +685,12 @@ class AnswerService:
         trace.retrieval_started = trace.started
         results = await asyncio.gather(
             self._retrieve(query.question),
-            *(self._retrieve(question) for question in self._broad_queries),
+            *(
+                self._retrieve(question)
+                for question in (
+                    self._broad_queries if family_queries is None else family_queries
+                )
+            ),
         )
         original = results[0]
         found = [r for r in results if r.status == "evidence_found" and r.evidence]
@@ -730,11 +774,9 @@ class AnswerService:
             else:
                 return None
 
-    async def _aparse(self, state: dict[str, Any]) -> dict[str, Any]:
-        """Strictly parse the model message into an ``AnswerCandidate``."""
-        trace: _Trace = state["trace"]
-        trace.generated = self._timer()
-        message = state["message"]
+    @staticmethod
+    def _candidate(message: Any, trace: _Trace) -> AnswerCandidate:
+        """Parse one model message; clean the answer of provider markers."""
         if not isinstance(message, BaseMessage) or not isinstance(message.content, str):
             raise _Unavailable("generation")
         usage = trace.usage = message_usage(message)
@@ -755,6 +797,33 @@ class AnswerService:
         if not candidate.citations:
             # An uncited answer is unverifiable: treat it as the model abstaining.
             raise _Abstention("model_abstained", usage)
+        answer = strip_provider_markers(candidate.answer)
+        if not answer:
+            raise _Abstention("invalid_output", usage)
+        return candidate.model_copy(update={"answer": answer})
+
+    async def _aparse(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Strictly parse the model message into an ``AnswerCandidate``.
+
+        An answer cut after ":" (announcing a list that never came) is
+        regenerated once; if still incomplete, the service abstains.
+        """
+        trace: _Trace = state["trace"]
+        trace.generated = self._timer()
+        candidate = self._candidate(state["message"], trace)
+        first = trace.usage
+        if is_incomplete(candidate.answer):  # type: ignore[arg-type]
+            logger.warning("answer_incomplete retry=true")
+            retry = await self._generation.ainvoke(  # type: ignore[union-attr]
+                {k: v for k, v in state.items() if k != "message"}
+            )
+            trace.generated = self._timer()
+            candidate = self._candidate(retry, trace)
+            total = _sum_tokens(first, trace.usage)
+            trace.usage = TokenUsage(total_tokens=total)
+            if is_incomplete(candidate.answer):  # type: ignore[arg-type]
+                raise _Abstention("invalid_output", trace.usage)
+        usage = trace.usage
         return {**state, "candidate": candidate, "usage": usage}
 
     async def _averify(self, state: dict[str, Any]) -> dict[str, Any]:
@@ -864,6 +933,10 @@ class AnswerService:
         trace.deadline = asyncio.get_running_loop().time() + self._expansion_deadline
         if self._broad(query):
             retrieval = await self._broad_retrieval(query, trace)
+        elif self._fomento(query):
+            retrieval = await self._broad_retrieval(
+                query, trace, (FOMENTO_FAMILY_QUERY,)
+            )
         elif self._expands(query):
             retrieval = await self._expanded_retrieval(query, trace)
         elif self._weak_min > 0 and self._standalone_rewrite(query):

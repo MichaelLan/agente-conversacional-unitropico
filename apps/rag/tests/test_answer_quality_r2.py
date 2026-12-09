@@ -16,10 +16,10 @@ import sqlite3
 from datetime import date
 
 import pytest
-from test_answer import VALID, Generator, service
+from test_answer import QUOTE, VALID, Generator, service
 from test_answer_quality import KeyedRetriever, evidence, expand_service, ids
 from test_followup import Rewriter, metrics
-from test_retrieval import CANDIDATE, Catalog, chunk
+from test_retrieval import CANDIDATE, ENTRY, Catalog, Retriever, chunk
 
 from unitropico_rag.core.settings import Settings
 from unitropico_rag.domain.answer import AnswerQuery
@@ -491,3 +491,115 @@ def test_expand_service_helper_still_expands_short_questions():
     )
     asyncio.run(svc.query(AnswerQuery("cuanto pagan")))
     assert len(retriever.calls) == 2
+
+
+# --- provider markers, truncated answers, fomento trigger -------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "clean"),
+    [
+        ("Hola citeturn0 mundo", "Hola mundo"),
+        ("Hola citeturn0 mundo", "Hola mundo"),
+        ("Dato.citeturn0search1turn1search0", "Dato."),
+        ("Dato fileciteturn0file0.", "Dato ."),
+        ("Sin  marcadores\n\nigual", "Sin marcadores\n\nigual"),
+    ],
+)
+def test_provider_markers_are_stripped(raw, clean):
+    """Prod leaked 'citeturn0' (optionally in private-use chars) into answers."""
+    from unitropico_rag.services.answer import strip_provider_markers
+
+    assert strip_provider_markers(raw) == clean.replace("\n\n", "\n\n")
+
+
+def test_prompt_forbids_inline_citations():
+    """Citations go only in the citations field."""
+    from unitropico_rag.services.prompt import SYSTEM_PROMPT
+
+    assert 'solo en el campo "citations"' in SYSTEM_PROMPT
+    assert 'Nunca termines "answer" en ":"' in SYSTEM_PROMPT
+
+
+def _payload(answer):
+    return {
+        "status": "answered",
+        "answer": answer,
+        "citations": [{"chunk_id": "c1", "quote": QUOTE}],
+    }
+
+
+class SequenceGenerator(Generator):
+    """Return the payloads in order, one per call."""
+
+    def __init__(self, answers):
+        """Keep the queued answers."""
+        super().__init__()
+        self.answers = list(answers)
+
+    async def complete(self, system_prompt, user_content):
+        """Serve the next queued answer."""
+        self.payload = _payload(
+            self.answers[min(len(self.calls), len(self.answers) - 1)]
+        )
+        return await super().complete(system_prompt, user_content)
+
+
+def _run_sequence(answers):
+    catalog = Catalog(ENTRY)
+    generator = SequenceGenerator(answers)
+    svc = service(
+        RetrievalService(Retriever((CANDIDATE,)), catalog), generator, catalog
+    )
+    return asyncio.run(svc.query(AnswerQuery("requisitos"))), generator
+
+
+def test_marker_stripped_before_return():
+    """See the test name."""
+    result, _ = _run_sequence(["Respuesta citeturn0 final"])
+    assert result.status == "answered" and result.answer == "Respuesta final"
+
+
+def test_truncated_answer_retries_once_and_recovers():
+    """See the test name."""
+    result, generator = _run_sequence(["Debes cumplir:", "Debes cumplir: A y B"])
+    assert result.status == "answered" and result.answer == "Debes cumplir: A y B"
+    assert len(generator.calls) == 2
+
+
+def test_truncated_answer_twice_abstains_with_bounded_cost():
+    """See the test name."""
+    result, generator = _run_sequence(["Debes cumplir:", "Requisitos:  "])
+    assert result.status == "abstained" and result.reason == "invalid_output"
+    assert len(generator.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "question", ["descuento en matrícula", "hay descuentos en la matricula?"]
+)
+def test_fomento_question_retrieves_fomento_family(question):
+    """The fomento line (Acuerdo 044) is always retrieved for discount questions."""
+    from unitropico_rag.services.broad import FOMENTO_FAMILY_QUERY, is_fomento_question
+
+    assert is_fomento_question(question)
+    retriever, catalog = _family_world()
+    retriever.by_question[question] = retriever.by_question[BROAD_FAMILY_QUERIES[0]]
+    svc = service(
+        RetrievalService(retriever, catalog),
+        Generator(),
+        catalog,
+        evidence_limit=4,
+        broad_per_family=1,
+    )
+    result = asyncio.run(svc.query(AnswerQuery(question)))
+    assert result.status == "answered"
+    assert sorted(q for q, _ in retriever.calls) == sorted(
+        [question, FOMENTO_FAMILY_QUERY]
+    )
+
+
+def test_non_fomento_question_is_not_fomento():
+    """See the test name."""
+    from unitropico_rag.services.broad import is_fomento_question
+
+    assert not is_fomento_question("requisitos renta joven")

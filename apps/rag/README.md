@@ -302,6 +302,14 @@ pregunta ─┬─ D1LexicalRetriever (FTS5 bm25, solo publicadas) ──┐
   rondas cada lista aporta su mejor chunk aún no tomado y el resto sigue en
   orden RRF (`followup_used=broad`). Sustituye a la reescritura de preguntas
   cortas (sin llamada al LLM); coste: 3 embeddings + 3 recuperaciones más.
+- **Fomento** (`is_fomento_question`): una pregunta sin historial que
+  mencione descuento, exoneración, matrícula, estímulo o fomento recupera
+  además `FOMENTO_FAMILY_QUERY` (Acuerdo 044) y fusiona igual que las amplias;
+  `descuento`/`exoneración` también se expanden en FTS (`fts_synonyms.py`).
+- **Salida del modelo**: `strip_provider_markers` elimina marcadores del
+  proveedor ("citeturn0", `filecite…`, caracteres de uso privado) y el
+  prompt prohíbe citas en línea. Una respuesta que termina en ":" (lista no
+  entregada) se regenera una sola vez; si persiste, `invalid_output`.
 - Interfaces async simples y sin FastAPI (`search(question, limit) →
   [RankedChunk]`, `embed(texts) → vectores`, `load(ids)`), envueltas como
   `BaseRetriever`/`Embeddings` de LangChain (ver arriba). `VectorRetriever`

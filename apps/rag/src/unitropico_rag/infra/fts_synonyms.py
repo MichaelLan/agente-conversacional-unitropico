@@ -67,6 +67,12 @@ _ENTRY = Expansion(
     primary=("ingreso", "requisitos"), backfill=("criterios", "inscripción")
 )
 
+# "descuento en matrícula": the fomento line (Acuerdo 044) says "exoneración",
+# "fomento" and "estímulos".
+_DISCOUNT = Expansion(
+    primary=("exoneración", "matrícula"), backfill=("fomento", "estímulos")
+)
+
 # Folded trigger -> expansion (natural spelling; matching is accent-insensitive).
 WELFARE_SYNONYMS: Mapping[str, Expansion] = {
     **_group(
@@ -108,6 +114,7 @@ WELFARE_SYNONYMS: Mapping[str, Expansion] = {
     ),
     **_group(("cuando", "fecha", "fechas", "plazo", "plazos"), _DATES),
     **_group(("edad", "edades"), _AGE),
+    **_group(("descuento", "descuentos", "exoneracion", "exoneraciones"), _DISCOUNT),
     **_group(
         (
             "entrar", "entro", "ingresar", "ingreso", "acceder", "acceso",
