@@ -126,12 +126,22 @@ MAX_ADMIN_BODY_BYTES = 64 * 1024
 # per astral code point) that is at most ~240 KB plus a 300-character reason.
 MAX_PAGE_OVERRIDE_BODY_BYTES = 256 * 1024
 _PAGE_OVERRIDES_PATH = re.compile(r"^/admin/versions/[^/]+/page-overrides$")
+# The evaluation import carries the whole dataset plus chat snapshots (~100 KB
+# for 66 items); 500 items stay well below 1 MiB.
+MAX_EVAL_IMPORT_BODY_BYTES = 1024 * 1024
+EVAL_IMPORT_PATH = "/admin/eval/import"
 
 
 def admin_body_limit(method: str, normalized_path: str) -> int:
-    """Body limit of an admin request: 256 KiB only for POST page-overrides."""
+    """Body limit of an admin request.
+
+    256 KiB for POST page-overrides, 1 MiB for POST /admin/eval/import and
+    64 KiB otherwise.
+    """
     if method.upper() == "POST" and _PAGE_OVERRIDES_PATH.match(normalized_path):
         return MAX_PAGE_OVERRIDE_BODY_BYTES
+    if method.upper() == "POST" and normalized_path == EVAL_IMPORT_PATH:
+        return MAX_EVAL_IMPORT_BODY_BYTES
     return MAX_ADMIN_BODY_BYTES
 
 
@@ -147,7 +157,8 @@ def early_admin_rejection(
     Order: 503 (no token), 401, then for methods with a body 413 when
     Content-Length exceeds the limit and 411 when it is missing or invalid on
     a chunked body. The limit is `max_bytes` when given, else
-    `admin_body_limit` (64 KiB; 256 KiB for POST .../page-overrides). Uploads
+    `admin_body_limit` (64 KiB; 256 KiB for POST .../page-overrides; 1 MiB for
+    POST /admin/eval/import). Uploads
     have their own check; other paths continue.
     """
     normalized = normalize_path(path)

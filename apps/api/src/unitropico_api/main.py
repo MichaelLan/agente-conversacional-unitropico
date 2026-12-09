@@ -4,6 +4,7 @@ from fastapi import FastAPI
 
 from unitropico_api.api.admin import create_admin_router, install_admin_error_handlers
 from unitropico_api.api.chat import create_chat_router, unavailable_body
+from unitropico_api.api.evaluation import create_eval_router
 from unitropico_api.api.faq import create_faq_router
 from unitropico_api.api.feedback import create_feedback_router
 from unitropico_api.api.health import router
@@ -26,6 +27,7 @@ from unitropico_api.services.admin import (
 )
 from unitropico_api.services.analytics import AnalyticsRepository, AnalyticsService
 from unitropico_api.services.chat import AnswerClient, ChatService
+from unitropico_api.services.evaluation import EvalRepository, EvalService
 from unitropico_api.services.faq import FaqRepository, FaqService
 from unitropico_api.services.interactions import (
     FeedbackService,
@@ -83,13 +85,15 @@ def create_app(
     analytics_repo: AnalyticsRepository | None = None,
     sources_repo: SourceRepository | None = None,
     rag_probe: RagProbe | None = None,
+    eval_repo: EvalRepository | None = None,
 ) -> FastAPI:
     """Compose logging, HTTP app and routes; settings default to os.environ.
 
     Without limiters (and RATE_LIMIT_REQUIRED unset) public routes are not
     rate limited; with RATE_LIMIT_REQUIRED a missing limiter answers 503.
     Without `interactions` nothing is logged and /feedback answers 503; the
-    FAQ, analytics and sources routes answer 503 without their repositories.
+    FAQ, analytics, sources and /admin/eval routes answer 503 without their
+    repositories.
     `faq_repo` serves both the FAQ service and the maintenance job.
     """
     settings = settings or Settings.from_mapping(os.environ)
@@ -163,5 +167,6 @@ def create_app(
             rag_probe,
         )
     )
+    app.include_router(create_eval_router(EvalService(eval_repo), token or None))
     install_admin_error_handlers(app)
     return app

@@ -3,7 +3,13 @@ from pathlib import Path
 
 import pytest
 
-from unitropico_api.infra import d1_analytics, d1_faq, d1_interactions, d1_sources
+from unitropico_api.infra import (
+    d1_analytics,
+    d1_eval,
+    d1_faq,
+    d1_interactions,
+    d1_sources,
+)
 
 QUERIES = Path(__file__).resolve().parents[3] / "infra" / "d1" / "queries.sql"
 PAIRS = [
@@ -51,6 +57,15 @@ PAIRS = [
     (d1_analytics, "DELETE_FEEDBACK", "delete_interaction_feedback"),
     (d1_analytics, "DELETE_INTERACTION", "delete_interaction"),
     (d1_sources, "PUBLISHED_SOURCE", "published_source"),
+    (d1_eval, "EVAL_DOCUMENT_UPSERT", "eval_document_upsert"),
+    (d1_eval, "EVAL_DOCUMENTS_ALL", "eval_documents_all"),
+    (d1_eval, "EVAL_ITEMS_BRIEF", "eval_items_brief"),
+    (d1_eval, "EVAL_ITEM_UPSERT", "eval_item_upsert"),
+    (d1_eval, "EVAL_ITEMS_ALL", "eval_items_all"),
+    (d1_eval, "EVAL_ITEM_BY_ID", "eval_item_by_id"),
+    (d1_eval, "EVAL_REVIEW_UPSERT", "eval_review_upsert"),
+    (d1_eval, "EVAL_ITEM_DELETE", "eval_item_delete"),
+    (d1_eval, "EVAL_REVIEW_DELETE", "eval_review_delete"),
 ]
 
 
@@ -71,7 +86,7 @@ def test_usage_statements_match_canonical_queries(module, constant, name):
 def test_every_usage_statement_is_listed():
     """No upper-case SQL constant of the usage adapters escapes the check."""
     listed = {(module.__name__, constant) for module, constant, _ in PAIRS}
-    for module in (d1_interactions, d1_faq, d1_analytics, d1_sources):
+    for module in (d1_interactions, d1_faq, d1_analytics, d1_sources, d1_eval):
         for name, value in vars(module).items():
             if re.fullmatch(r"[A-Z][A-Z_]*", name) and isinstance(value, str):
                 if re.match(r"\s*(SELECT|INSERT|UPDATE|DELETE)\b", value):

@@ -13,6 +13,7 @@ from unitropico_api.core.logger import configure_logger, get_logger
 from unitropico_api.core.settings import Settings
 from unitropico_api.infra.d1 import D1DocumentRepository
 from unitropico_api.infra.d1_analytics import D1AnalyticsRepository
+from unitropico_api.infra.d1_eval import D1EvalRepository
 from unitropico_api.infra.d1_faq import D1FaqRepository
 from unitropico_api.infra.d1_interactions import D1InteractionRepository
 from unitropico_api.infra.d1_sources import D1SourceRepository
@@ -73,6 +74,7 @@ def _compose(env):
         analytics_repo=D1AnalyticsRepository(usage),
         sources_repo=D1SourceRepository(usage),
         rag_probe=client,
+        eval_repo=D1EvalRepository(usage),
     )
     return RequestEnvMiddleware(app)
 

@@ -247,7 +247,9 @@ ruta `/admin/*` (ruta normalizada: `//` y `/` final):
   admite hasta **256 KiB** (`MAX_PAGE_OVERRIDE_BODY_BYTES`, `admin_body_limit`):
   20 000 caracteres son hasta ~80 KB en UTF-8 crudo (caracteres de 4 bytes) y
   ~240 KB si el cliente escapa todo como `\uXXXX`; el resto de rutas (incluido
-  `DELETE …/page-overrides/{oid}`) sigue en 64 KiB. `POST /admin/uploads`
+  `DELETE …/page-overrides/{oid}`) sigue en 64 KiB, salvo
+  `POST /admin/eval/import` (**1 MiB**, `MAX_EVAL_IMPORT_BODY_BYTES`: dataset
+  completo + instantáneas del chat). `POST /admin/uploads`
   conserva su propio límite (`ADMIN_MAX_UPLOAD_BYTES`; 411 si falta
   `Content-Length`, 413 si lo supera).
 - Cualquier otro método o ruta sigue a FastAPI, que repite auth y límites como
@@ -478,6 +480,40 @@ sobre de error que el resto de `/admin/*`.
 `IngestionLauncher` como `Protocol`), `infra/d1.py`, `infra/r2.py`,
 `infra/workflow.py` (adaptadores; reciben un *provider* del binding),
 `api/admin.py` (router, auth y manejadores de error).
+
+### Evaluación del dataset RAG (migración `0003_eval_reviews.sql`)
+
+Sección «Evaluación» del panel: el autor valida
+`evaluations/rag/datasets/candidates.jsonl` ítem a ítem. El archivo en Git sigue
+siendo la fuente de verdad: se importa, se revisa y se exporta el JSONL final
+para commitearlo. Mismo Bearer, sobre de error y 503 `storage_unavailable`.
+
+| Ruta | Respuesta | Errores |
+|---|---|---|
+| `POST /admin/eval/import` | `{items[], documents{key: {title, version_id, page_count}}, chat?{id: snapshot}}` → `{imported, created, updated, unchanged, chat_updated, documents, reviews_reset[], removed[]}` | 422 `invalid_request`/`invalid_dataset` |
+| `GET /admin/eval/items` | `{items: [{id, position, item, chat, imported_at, review}], documents, summary{total, pending, correct, fix, discard}}` | |
+| `GET /admin/eval/documents` | `{documents}` | |
+| `POST /admin/eval/reviews/{id}` | `{decision: correct\|fix\|discard, edited_item?, comment?}` → `{review: {item_id, decision, edited_item, comment, reviewed_at, updated_at}}` | 404 `eval_item_not_found`, 422 `invalid_request`/`invalid_item` |
+| `DELETE /admin/eval/reviews/{id}` | 204 (vuelve a pendiente) | 404 `eval_item_not_found` |
+| `GET /admin/eval/export` | `text/plain` JSONL en el orden original | |
+
+- La importación valida cada ítem con las reglas de `evaluations/rag/datasets/schema.md`
+  (`domain/evaluation.py:validate_record`, port de `unitropico_eval/dataset.py`:
+  mantener ambos alineados), con los `page_count` de `documents`. Hace upsert de
+  ítems y documentos en un solo batch. **La importación reemplaza el conjunto de
+  ítems completo**: los ítems ausentes se borran con su revisión (`removed[]`), y
+  los ítems cuyo contenido cambió pierden su revisión y vuelven a pendiente
+  (`reviews_reset[]`); las revisiones de ítems sin cambios se conservan. Una
+  instantánea de chat ausente conserva la anterior.
+- `fix` exige `edited_item` (mismo `id`, válido con el mismo esquema); `correct`
+  y `discard` lo prohíben. `reviewed_at` guarda la primera decisión.
+- Exportación: `correct` → `source: validated_by_staff`, `validated: true`;
+  `fix` → ítem corregido con lo mismo; `discard` → omitido; pendiente → sin
+  cambios. Sin revisiones, el export es idéntico byte a byte al archivo importado.
+- Las revisiones solo se guardan con `POST` (sin `PUT`): el proxy de `apps/web`
+  solo reenvía GET/POST/PATCH/DELETE a `/api/admin/*`.
+- Capas: `domain/evaluation.py`, `services/evaluation.py` (`EvalService`,
+  puerto `EvalRepository`), `infra/d1_eval.py`, `api/evaluation.py`.
 
 ## Configuración (env del Worker)
 
