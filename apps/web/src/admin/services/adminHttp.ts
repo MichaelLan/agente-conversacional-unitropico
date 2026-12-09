@@ -3,6 +3,12 @@ import { AdminApiError, FIXED_MESSAGES, REQUEST_TIMEOUT_MS, errorFrom, type Admi
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE'
 
+/** Fetcher que además lee texto (respuestas `text/plain`, p. ej. la exportación JSONL). */
+export type TextFetcher = (
+  input: string,
+  init: RequestInit,
+) => Promise<Pick<Response, 'status' | 'json' | 'text'>>
+
 export interface AdminCallInit {
   method?: Method
   /** Cuerpo JSON (se serializa aquí). */
@@ -70,7 +76,37 @@ export function createAdminCaller({ getToken, fetcher, signal }: AdminApiOptions
     throw errorFrom(response.status, body)
   }
 
-  return { json, empty }
+  /** GET de texto plano (200) con el mismo saneado de errores; los errores siguen siendo JSON. */
+  async function text(path: string, textFetcher?: TextFetcher, timeoutMs = REQUEST_TIMEOUT_MS): Promise<string> {
+    const authorization = bearer()
+    const timeout = AbortSignal.timeout(timeoutMs)
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
+    const send: TextFetcher = textFetcher ?? ((input, init) => fetch(input, init))
+    let response: Awaited<ReturnType<TextFetcher>>
+    try {
+      response = await send(path, { method: 'GET', headers: { Accept: 'text/plain, application/json', Authorization: authorization }, signal: combined })
+    } catch {
+      throw timeout.aborted
+        ? new AdminApiError('timeout', FIXED_MESSAGES.timeout)
+        : new AdminApiError('network', FIXED_MESSAGES.network)
+    }
+    if (response.status === 200) {
+      try {
+        return await response.text()
+      } catch {
+        throw new AdminApiError('invalid_response', FIXED_MESSAGES.invalid_response, 200)
+      }
+    }
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch {
+      body = null
+    }
+    throw errorFrom(response.status, body)
+  }
+
+  return { json, empty, text }
 }
 
 export type AdminCaller = ReturnType<typeof createAdminCaller>

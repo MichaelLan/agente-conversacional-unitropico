@@ -223,7 +223,7 @@ test('views map to hashes without leaking anything else', () => {
   assert.equal(views.viewFromHash('#comentarios'), 'feedback')
   assert.equal(views.viewFromHash('#token=abc'), 'documents')
   assert.equal(views.hashForView('faq'), '#preguntas-frecuentes')
-  assert.deepEqual(views.ADMIN_VIEWS.map(v => v.label), ['Documentos', 'Analítica', 'Preguntas frecuentes', 'Comentarios'])
+  assert.deepEqual(views.ADMIN_VIEWS.map(v => v.label), ['Documentos', 'Analítica', 'Preguntas frecuentes', 'Comentarios', 'Evaluación'])
 })
 
 const newSfcs = ['AnalyticsPanel.vue', 'FeedbackPanel.vue', 'KpiTile.vue', 'DailyBars.vue', 'PanelShell.vue', 'ConfirmDialog.vue',

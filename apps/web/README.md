@@ -323,6 +323,25 @@ App Vite multipágina sin router: `admin/index.html` → `src/admin/main.ts` →
   success publicado, warning revisión, error fallido). Detalle con `UTabs`.
 - Sin dependencias nuevas (lockfile intacto). Tests: `tests/admin-*.test.mjs`.
 
+### Evaluación (`#evaluacion`)
+
+Validación del dataset RAG ítem a ítem (`EvalPanel.vue`, `useEvalReview.ts`,
+`lib/evaluation.ts`, `services/evalAdminApi.ts`) sobre `GET /api/admin/eval/items`,
+`POST|DELETE /api/admin/eval/reviews/{id}` (POST porque el proxy no admite PUT) y
+`GET /api/admin/eval/export` (`text/plain`). Progreso, filtros (split, categoría,
+decisión), búsqueda sin tildes, lista + detalle (dos columnas en `lg`, lista
+plegable en móvil). El detalle muestra pregunta e historial, comportamiento
+esperado, referencia con comprobación literal (espacios normalizados; aviso si solo
+coincide sin tildes), notas y flags, el oro con el texto de página bajo demanda
+(`GET /admin/versions/{version_id}/pages`, caché por versión/página; páginas de oro
+abiertas y vecinas ±1 plegadas; resaltado por segmentos con `<mark>`) y la respuesta
+guardada del chat con indicador de intersección con el oro. Decisiones
+Correcta/Corregir/Descartar optimistas con reversión (pulsar la actual la quita);
+«Corregir» abre un formulario validado como `schema.md` (páginas dentro de
+`page_count`). Atajos `j`/`k` y `1`/`2`/`3`, ignorados al escribir o con
+modificadores. «Exportar» muestra el JSONL para copiar. Sin ítems, indica importar
+con `evaluations/rag/import_admin.py`. Tests: `tests/admin-eval.test.mjs`.
+
 ### Revisión de texto y correcciones OCR
 
 El detalle de versión tiene tres pestañas: **Resumen**, **Texto extraído** y **Correcciones**.

@@ -4,6 +4,7 @@ export const ADMIN_VIEWS = [
   { id: 'analytics', hash: 'analitica', label: 'Analítica', icon: 'i-lucide-chart-column' },
   { id: 'faq', hash: 'preguntas-frecuentes', label: 'Preguntas frecuentes', icon: 'i-lucide-list-checks' },
   { id: 'feedback', hash: 'comentarios', label: 'Comentarios', icon: 'i-lucide-message-square-text' },
+  { id: 'evaluation', hash: 'evaluacion', label: 'Evaluación', icon: 'i-lucide-clipboard-check' },
 ] as const
 
 export type AdminView = (typeof ADMIN_VIEWS)[number]['id']

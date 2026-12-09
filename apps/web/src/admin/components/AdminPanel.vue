@@ -16,6 +16,7 @@ import VersionDetailSlideover from './VersionDetailSlideover.vue'
 import AnalyticsPanel from './AnalyticsPanel.vue'
 import FaqCurationPanel from './FaqCurationPanel.vue'
 import FeedbackPanel from './FeedbackPanel.vue'
+import EvalPanel from './EvalPanel.vue'
 import { hashForView, viewFromHash, type AdminView } from '../lib/views'
 import { useAdminDocuments } from '../composables/useAdminDocuments'
 import { STATUS_FILTERS, countByFilter, matchesFilter, type StatusFilter } from '../lib/versions'
@@ -167,6 +168,10 @@ const detailBusy = computed(() => docs.detail.value !== null && docs.busy.value[
     />
     <FeedbackPanel
       v-else-if="view === 'feedback'"
+      :session="session"
+    />
+    <EvalPanel
+      v-else-if="view === 'evaluation'"
       :session="session"
     />
     <UDashboardPanel
