@@ -10,7 +10,7 @@ import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
-from unitropico_eval import annotation, report, runners
+from unitropico_eval import admin_sync, annotation, report, runners
 from unitropico_eval.client import JsonClient
 from unitropico_eval.dataset import (
     CATEGORIES,
@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATASET = ROOT / "datasets" / "candidates.jsonl"
 DEFAULT_DOCMAP = ROOT / "datasets" / "document_map.json"
 DEFAULT_REPORTS = ROOT / "reports"
+DEFAULT_TOKEN_FILE = ROOT.parents[1] / ".secrets" / "admin_token"
+DEFAULT_ADMIN_BASE = "https://unitropico.michaellan.dev/api"
 MODES = ("hybrid", "lexical", "semantic", "unknown")
 
 
@@ -137,7 +139,96 @@ def build_parser() -> argparse.ArgumentParser:
 
     score = sub.add_parser("score-annotations", help="agrega un CSV ya anotado")
     score.add_argument("csv", type=Path)
+
+    imp = sub.add_parser(
+        "import-admin", help="envía el dataset al panel admin (Evaluación)"
+    )
+    _add_admin(imp)
+    imp.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
+    imp.add_argument("--chat", type=Path, help="instantánea del chat (opcional)")
+    imp.add_argument(
+        "--apply", action="store_true", help="envía (por defecto solo simula)"
+    )
+
+    exp = sub.add_parser(
+        "export-admin", help="descarga el dataset revisado del panel admin"
+    )
+    _add_admin(exp)
+    exp.add_argument("--output", type=Path, default=DEFAULT_DATASET)
+    exp.add_argument("--dry-run", action="store_true", help="no escribe el archivo")
     return parser
+
+
+def _add_admin(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-url", default=DEFAULT_ADMIN_BASE)
+    parser.add_argument("--document-map", type=Path, default=DEFAULT_DOCMAP)
+    parser.add_argument(
+        "--token-file",
+        type=Path,
+        default=DEFAULT_TOKEN_FILE,
+        help="archivo con ADMIN_TOKEN (nunca se imprime)",
+    )
+    parser.add_argument("--timeout", type=float, default=60.0)
+
+
+def _cmd_import_admin(
+    args: argparse.Namespace, transport: admin_sync.Transport | None = None
+) -> int:
+    raw_map = json.loads(args.document_map.read_text(encoding="utf-8"))
+    records = load_records(args.dataset)
+    chat = None
+    if args.chat:
+        ids = {r.get("id") for r in records if isinstance(r, dict)}
+        chat = admin_sync.load_chat(args.chat, ids, DocumentMap.from_dict(raw_map))
+    payload = admin_sync.build_import_payload(records, raw_map, chat)
+    body = admin_sync.encode(payload)
+    url = admin_sync.endpoint(args.base_url, admin_sync.IMPORT_PATH)
+    summary = {
+        "endpoint": _safe_url(url),
+        "items": len(payload["items"]),
+        "documents": len(payload["documents"]),
+        "chat": len(payload.get("chat", {})),
+        "bytes": len(body),
+        "mode": "apply" if args.apply else "dry-run",
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if not args.apply:
+        print("Simulación: no se envió nada (use --apply).", file=sys.stderr)
+        return 0
+    token = admin_sync.read_token(args.token_file)
+    result = admin_sync.send_import(
+        transport or admin_sync.UrllibTransport(args.timeout), url, token, body
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_export_admin(
+    args: argparse.Namespace, transport: admin_sync.Transport | None = None
+) -> int:
+    docmap = DocumentMap.load(args.document_map)
+    url = admin_sync.endpoint(args.base_url, admin_sync.EXPORT_PATH)
+    token = admin_sync.read_token(args.token_file)
+    text = admin_sync.fetch_export(
+        transport or admin_sync.UrllibTransport(args.timeout), url, token
+    )
+    records = admin_sync.check_export(text, docmap.page_counts)
+    validated = sum(1 for r in records if r.get("validated"))
+    print(
+        json.dumps(
+            {"endpoint": _safe_url(url), "items": len(records), "validated": validated},
+            indent=2,
+        )
+    )
+    if args.dry_run:
+        print("Simulación: no se escribió el archivo.", file=sys.stderr)
+        return 0
+    admin_sync.write_atomic(args.output, records)
+    print(f"→ {_display_path(args.output)}")
+    validate_args = argparse.Namespace(
+        dataset=args.output, document_map=args.document_map, seed=DEFAULT_SEED
+    )
+    return _cmd_validate(validate_args)
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -237,6 +328,10 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_validate(args)
         if args.command in ("retrieval", "answer"):
             return _run(args)
+        if args.command == "import-admin":
+            return _cmd_import_admin(args)
+        if args.command == "export-admin":
+            return _cmd_export_admin(args)
         if args.command == "compare":
             runs = [json.loads(p.read_text(encoding="utf-8")) for p in args.runs]
             text = report.render_comparison(runs)

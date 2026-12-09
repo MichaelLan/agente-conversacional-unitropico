@@ -52,6 +52,28 @@ harness no puede verificar el modo efectivo (el contrato no lo expone; `hybrid`
 degrada a léxico si falta Vectorize, ver `apps/rag/README.md`): revisar el log
 `retrieval_degraded` del servidor y anotarlo con `--note`.
 
+## Validación en el panel admin (Evaluación)
+
+La revisión ítem a ítem se hace en `/admin/#evaluacion`. Sincronización
+(stdlib; token leído de un archivo y nunca impreso; `--base-url` por defecto
+`https://unitropico.michaellan.dev/api`):
+
+```sh
+# Importar: valida localmente y SIMULA por defecto; --apply envía POST /admin/eval/import
+uv run python -m unitropico_eval import-admin [--chat <data.json|chat_cache.json|{id: snapshot}>] \
+    [--token-file ../../.secrets/admin_token] [--apply]
+# Exportar: GET /admin/eval/export, valida y escribe datasets/candidates.jsonl de forma atómica
+uv run python -m unitropico_eval export-admin [--output datasets/candidates.jsonl] [--dry-run]
+```
+
+`import_admin.py` y `export_admin.py` son atajos equivalentes (`uv run python
+import_admin.py --apply`). La importación reemplaza el conjunto completo de ítems
+y el mapa de documentos (`{clave: {title, version_id, page_count}}`): los ítems
+ausentes se borran con su revisión, los modificados vuelven a pendiente
+(`reviews_reset`) y las revisiones de ítems sin cambios se conservan. `--base-url`
+exige https (http solo para localhost/127.0.0.1). La exportación no escribe nada si el JSONL recibido no pasa
+`validate` y al terminar ejecuta `validate` sobre el archivo escrito.
+
 ## Límite de tasa y ampliaciones recientes
 
 - `--delay SEGUNDOS` (defecto 3.5) espacia las peticiones; un HTTP 429 se reintenta
@@ -211,6 +233,7 @@ src/unitropico_eval/
   runners.py     ejecuta y puntúa cada ítem
   report.py      agregados por grupo, Markdown, comparación
   annotation.py  CSV de fidelidad y su agregado
+  admin_sync.py  importación/exportación con el panel admin (transporte inyectable)
   cli.py         subcomandos
 tests/           métricas a mano, cliente contra http.server local, esquema del dataset, CLI e2e
 ```
